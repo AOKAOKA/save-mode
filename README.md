@@ -1,5 +1,7 @@
 # 存档模式（Save Mode）
 
+[简体中文](README.md) | [English](README.en.md)
+
 让 AI 助手换会话不丢状态。
 
 **会话是草稿纸，工作区是存档点；会话可换，状态不换。**

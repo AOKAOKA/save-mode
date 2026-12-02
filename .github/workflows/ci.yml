@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 语法检查
+        run: python -m py_compile hooks/*.py
+
+      - name: 模板完整性
+        run: |
+          test -f templates/CLAUDE.md
+          test -f templates/assistant/HANDOFF.md
+          test -f templates/assistant/HANDOFF-archive.md
+          test -f templates/assistant/persona.md
+          test -f templates/memory/MEMORY.md
+          test -f templates/memory/example.md
+
+      - name: 注入脚本冒烟测试
+        run: |
+          printf '# test\n\nhello handoff\n' > /tmp/handoff.md
+          python hooks/handoff-inject.py --file /tmp/handoff.md --max-lines 120 --max-bytes 12000 | grep -q 'hello handoff'
