@@ -42,7 +42,8 @@ save-mode/
 ├── README.en.md
 ├── LICENSE
 ├── docs/
-│   └── guide.md          # full implementation guide (Chinese)
+│   ├── guide.md          # full implementation guide (Chinese)
+│   └── reliability.md    # reliability upgrade: 7 → 8.5 (Chinese)
 ├── templates/            # copy-ready skeleton
 │   ├── CLAUDE.md
 │   ├── assistant/
@@ -55,9 +56,13 @@ save-mode/
 └── hooks/                # optional automation
     ├── handoff-inject.py
     ├── memory-index-sync.py
+    ├── memory-lint.py
+    ├── protocol-check.py
+    ├── handoff-guard.py
     ├── session-start-context.py
     ├── session-end-capture.py
-    └── session-ack.py
+    ├── session-ack.py
+    └── selftest.py
 ```
 
 ## Hooks (optional)
@@ -68,6 +73,9 @@ save-mode/
 |---|---|
 | `handoff-inject.py` | Inject the handoff with a hard 120-line / 12KB cap |
 | `memory-index-sync.py` | Add missing memory-index entries; never deletes or rewrites |
+| `memory-lint.py` | Lint index/file consistency, duplicates, missing frontmatter, long lines, stale files |
+| `protocol-check.py` | Stop hook: block once if the session never read or wrote the handoff |
+| `handoff-guard.py` | PostToolUse: record handoff versions and warn when over the limit |
 | `session-start-context.py` | Print a one-line notice when unarchived sessions exist |
 | `session-end-capture.py` | Capture handoff material at session end (redacted, JSONL) |
 | `session-ack.py` | Mark the inbox as processed |
@@ -98,6 +106,29 @@ Configure them in `.claude/settings.json`:
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ./hooks/protocol-check.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I ./hooks/handoff-guard.py",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }
@@ -108,6 +139,16 @@ Configure them in `.claude/settings.json`:
 **Configured is not the same as executed.** Start a new session and ask the assistant: "Did you receive a `## Last handoff` block at the start?" If not, check the settings scope, whether your client disables project config, and whether the command runs manually.
 
 Some Claude Code distributions start with `--setting-sources ""`, which disables user-level and project-level hooks and `CLAUDE.md`. In that case, put "read the handoff at the start" into whatever instruction channel you control; manual reading works just as well.
+
+## Reliability upgrade (7 → 8.5)
+
+If the hooks already run but you worry about the model skipping the handoff, index rot, or silent handoff growth, see [docs/reliability.md](docs/reliability.md) (Chinese). It adds:
+
+- `protocol-check.py` — Stop hook: if the session never read or wrote the handoff, block once;
+- `memory-lint.py` — lint missing/unindexed/duplicate entries, missing frontmatter, long lines, stale files;
+- `handoff-guard.py` — record every handoff write and warn when it exceeds 120 lines / 12KB.
+
+Run `python -I hooks/selftest.py` to verify these hooks offline.
 
 ## Maintenance
 
