@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 .DS_Store
+/assistant/.hooks/
+/.claude/settings.local.json
+.memory-index.lock
+.save-mode-*

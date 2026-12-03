@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Find keywords in one explicitly selected memory index; never read memory bodies."""
+
+import argparse
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from save_mode_memory import INDEX_NAME, default_memory_dir, index_entries
+from save_mode_state import workspace_root
+
+PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+MAX_INDEX_BYTES = 128 * 1024
+
+
+def normalize(text):
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def search(directory, words, limit):
+    index = directory / INDEX_NAME
+    if index.is_symlink() or not index.is_file():
+        return []
+    with index.open("rb") as stream:
+        data = stream.read(MAX_INDEX_BYTES + 1)
+    if len(data) > MAX_INDEX_BYTES:
+        raise ValueError(f"index exceeds {MAX_INDEX_BYTES} bytes; split it: {index}")
+    hits = {}
+    for title, name, summary in index_entries(data.decode("utf-8")):
+        headline = normalize(f"{title} {name}")
+        line = f"{headline} {normalize(summary)}"
+        if not all(word in line for word in words):
+            continue
+        path = directory / name
+        if not path.is_symlink() and path.is_file():
+            rank = sum(word in headline for word in words)
+            hits[path] = max(hits.get(path, 0), rank)
+    return sorted(hits, key=lambda path: (-hits[path], path.name))[:limit]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--project", help="one lowercase project slug")
+    scope.add_argument("--shared", action="store_true", help="the existing workspace memory index")
+    parser.add_argument("--workspace", type=Path)
+    parser.add_argument("--memory-dir", type=Path, help="override the shared memory directory")
+    parser.add_argument("--limit", type=int, choices=range(1, 11), default=5)
+    parser.add_argument("keywords", nargs="+")
+    args = parser.parse_args()
+    words = normalize(" ".join(args.keywords)).split()
+    if not words:
+        parser.error("enter at least one nonempty keyword")
+    workspace = workspace_root(args.workspace)
+    if args.project is not None:
+        if args.memory_dir or not PROJECT_ID.fullmatch(args.project):
+            parser.error("--project expects a lowercase slug and cannot be combined with --memory-dir")
+        directory = workspace / "assistant" / "project-memory" / args.project
+        if directory.resolve() != directory:
+            raise ValueError("project memory must not cross symbolic links")
+    else:
+        directory = (args.memory_dir or default_memory_dir(workspace)).resolve()
+    for path in search(directory, words, args.limit):
+        print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"memory-find: {exc}", file=sys.stderr)
+        sys.exit(1)

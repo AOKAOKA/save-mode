@@ -1,246 +1,128 @@
 #!/usr/bin/env python3
-"""Capture a compact, read-only handoff record when a Claude session ends.
-
-This script never calls a model and never edits the original transcript. It
-only reads the tail of the transcript, takes the last user/assistant text
-blocks, and appends one JSON line to assistant/.hooks/session-inbox.jsonl.
-
-Designed to be safe as a SessionEnd command hook: any failure exits 0.
-"""
-
-from __future__ import annotations
+"""Optional SessionEnd hook: retain a short, redacted preview of a completed turn."""
 
 import argparse
-import contextlib
-import datetime
 import json
-import os
 import re
-import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
-WORKSPACE = Path(__file__).resolve().parents[2]
-DEFAULT_DATA_DIR = WORKSPACE / "assistant" / ".hooks"
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+from save_mode_state import lock, read_rows, workspace_root, write_rows
+from save_mode_transcript import blocks, current_turn, text_of
+
 INBOX_NAME = "session-inbox.jsonl"
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-Unix fallback
-    fcntl = None
-
-
-def now_iso() -> str:
-    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def compact(text: str, limit: int = 300) -> str:
-    text = re.sub(r"\s+", " ", str(text or "")).strip()
-    return text[:limit]
+REDACTIONS = (
+    (re.compile(r"-----BEGIN [^\n-]*PRIVATE KEY-----.*?(?:-----END [^\n-]*PRIVATE KEY-----|\Z)", re.DOTALL),
+     "[REDACTED]"),
+    (re.compile(r"(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:\b(?:api[_-]?key|[\w-]*token|secret|password|passwd|authorization|x-api-key)\b"
+                r"|密钥|口令|密码|令牌)[\"']?\s*[:=：]\s*)"
+                r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;]+)"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:sk-|gh[pousr]_|github_pat_|wbk[-_]|as_sk[-_]|AKIA)[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"(https?://)[^\s/@:]+:[^\s/@]+@"), r"\1[REDACTED]@"),
+)
 
 
-def redact(text: str) -> str:
-    """Remove common credential-shaped strings from captured previews."""
-    text = re.sub(
-        r"(?i)\b(api[_-]?key|token|secret|password|passwd|authorization)\b"
-        r"\s*[:=]\s*[^\s,;]{4,}",
-        r"\1=***",
-        text,
-    )
-    text = re.sub(r"\b(sk|ghp|gho|wbk|as_sk)[-_][A-Za-z0-9_\-]{10,}", "***", text)
-    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{12,}", "Bearer ***", text)
-    return text
+def preview(text, limit):
+    for pattern, replacement in REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def read_input(path: str | None) -> dict:
-    raw = Path(path).read_text(encoding="utf-8") if path else sys.stdin.read()
-    if not raw.strip():
-        return {}
-    data = json.loads(raw)
-    return data if isinstance(data, dict) else {}
-
-
-def tail_bytes(path: Path, limit: int = 512 * 1024) -> str:
-    data = path.read_bytes()
-    if len(data) > limit:
-        data = data[-limit:]
-    return data.decode("utf-8", errors="ignore")
-
-
-def message_text(message: object) -> str:
-    if isinstance(message, str):
-        return message
-    if not isinstance(message, dict):
-        return ""
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    parts: list[str] = []
-    for block in content:
-        if isinstance(block, str):
-            parts.append(block)
-        elif isinstance(block, dict) and block.get("type") == "text":
-            value = block.get("text")
-            if isinstance(value, str):
-                parts.append(value)
-    return " ".join(parts)
-
-
-def last_texts(transcript: str | None) -> tuple[str, str]:
-    """Return (last user text, last assistant text), ignoring tool blocks."""
-    if not transcript:
-        return "", ""
-    path = Path(transcript)
-    if not path.is_file():
-        return "", ""
-    last_user = ""
-    last_assistant = ""
-    for line in tail_bytes(path).splitlines():
-        line = line.strip()
-        if not line:
+def last_pair(path):
+    user, following = current_turn(path)
+    if user is None:
+        return None
+    question = text_of(user["message"].get("content"))
+    reply, message_id, answered_at = [], None, None
+    for row in following:
+        if row["type"] != "assistant":
             continue
-        try:
-            obj = json.loads(line)
-        except Exception:
+        if row.get("isApiErrorMessage") or any(block.get("type") == "tool_use" for block in blocks(row)):
+            reply, message_id, answered_at = [], None, None
             continue
-        kind = obj.get("type")
-        if kind not in ("user", "assistant"):
-            continue
-        text = redact(compact(message_text(obj.get("message")), 4000))
-        if not text:
-            continue
-        if kind == "user":
-            last_user = text
-        else:
-            last_assistant = text
-    return compact(last_user), compact(last_assistant)
+        message = row["message"]
+        text = text_of(message.get("content"))
+        if text:
+            if not message_id or message.get("id") != message_id:
+                reply = []
+            message_id, answered_at = message.get("id"), row.get("timestamp")
+            reply.append(text)
+    return (question, "\n".join(reply), answered_at) if question and reply and answered_at else None
 
 
-def git_info(cwd: str) -> tuple[list[str], list[str]]:
-    if not cwd or not Path(cwd).is_dir():
-        return [], []
+def time_of(row):
     try:
-        out = subprocess.check_output(
-            ["git", "-C", cwd, "status", "--short"],
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            text=True,
-        )
-    except Exception:
-        return [], []
-    lines = [line for line in out.splitlines() if line.strip()][:20]
-    files: list[str] = []
-    for line in lines:
-        rest = line[3:].strip() if len(line) > 3 else line.strip()
-        if " -> " in rest:
-            rest = rest.split(" -> ")[-1].strip()
-        if rest and rest not in files:
-            files.append(rest)
-    return lines, files
+        return datetime.fromisoformat(row["ts"].replace("Z", "+00:00")).timestamp()
+    except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError):
+        return 0
 
 
-@contextlib.contextmanager
-def locked(path: Path):
-    if fcntl is None:
-        yield
+def update_inbox(inbox, record, *, retention_days, max_records, preview_chars):
+    if record is None and not inbox.is_file():
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with lock(inbox.parent / ".inbox.lock"):
+        # A delayed hook must not expire a newer preview written while it waited.
+        now = datetime.now().timestamp()
+        cutoff = now - retention_days * 86400
+        previous = read_rows(inbox)
+        latest = {}
+        # Existing rows are migrated to short previews as well, without touching a legacy archive.
+        for row in sorted(previous + ([record] if record else []), key=time_of):
+            sid = row.get("session_id")
+            if not isinstance(sid, str) or not sid or not cutoff <= time_of(row) <= now:
+                continue
+            question, answer = (text_of(row.get(key)) for key in ("last_user", "last_assistant"))
+            old = latest.get(sid)
+            if question and answer and (old is None or time_of(old) < time_of(row)):
+                latest[sid] = {"ts": row["ts"], "session_id": sid, "last_user": preview(question, preview_chars),
+                               "last_assistant": preview(answer, preview_chars)}
+        kept = sorted(latest.values(), key=time_of)[-max_records:]
+        if kept != previous or (inbox.exists() and inbox.stat().st_mode & 0o777 != 0o600):
+            write_rows(inbox, kept)
 
 
-def load_records(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    records: list[dict] = []
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            value = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(value, dict):
-            records.append(value)
-    return records
-
-
-def write_records(path: Path, records: list[dict], max_records: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if len(records) > max_records:
-        overflow = records[:-max_records]
-        archive = path.with_name(path.name + ".1")
-        with archive.open("a", encoding="utf-8") as handle:
-            for record in overflow:
-                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-        records = records[-max_records:]
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
-    parser.add_argument("--max-records", type=int, default=200)
-    parser.add_argument("--input", help="read hook JSON from a file instead of stdin")
-    parser.add_argument("--transcript", help="override transcript_path (for testing)")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path)
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--retention-days", type=int, default=7)
+    parser.add_argument("--max-records", type=int, default=100)
+    parser.add_argument("--preview-chars", type=int, default=600)
+    parser.add_argument("--disabled", action="store_true", help="do not read or capture a transcript; still prune old rows")
+    parser.add_argument("--prune", action="store_true", help="apply retention now, without a hook event")
+    parser.add_argument("--input", type=Path, help="read a hook event from a file instead of stdin")
+    parser.add_argument("--transcript", type=Path, help="override the event's transcript_path")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
-
+    for name, maximum in (("retention_days", 30), ("max_records", 200), ("preview_chars", 1200)):
+        if not 1 <= getattr(args, name) <= maximum:
+            parser.error(f"--{name.replace('_', '-')} must be between 1 and {maximum}")
     try:
-        data = read_input(args.input)
-        data_dir = Path(args.data_dir).resolve()
-        data_dir.mkdir(parents=True, exist_ok=True)
-        inbox = data_dir / INBOX_NAME
-        cwd = str(data.get("cwd") or WORKSPACE)
-        transcript = args.transcript or data.get("transcript_path")
-        sid = str(data.get("session_id") or "")
-        if not sid and not transcript:
-            if args.verbose:
-                print("skip: no session_id and no transcript", file=sys.stderr)
-            return 0
-        last_user, last_assistant = last_texts(transcript)
-        git_status, files_changed = git_info(cwd)
-        record = {
-            "ts": now_iso(),
-            "session_id": sid,
-            "cwd": cwd,
-            "reason": str(data.get("reason") or data.get("hook_event_name") or ""),
-            "transcript": str(transcript or ""),
-            "last_user": last_user,
-            "last_assistant": last_assistant,
-            "git_status": git_status,
-            "files_changed": files_changed,
-        }
-        with locked(data_dir / ".inbox.lock"):
-            records = load_records(inbox)
-            sid = record["session_id"]
-            if sid:
-                for index in range(len(records) - 1, -1, -1):
-                    if records[index].get("session_id") == sid:
-                        records[index] = record
-                        break
-                else:
-                    records.append(record)
-            else:
-                records.append(record)
-            write_records(inbox, records, max(1, args.max_records))
-        if args.verbose:
-            print(f"captured {record['session_id'] or '(no session id)'} -> {inbox}")
-    except Exception as exc:  # hook must never block session exit
-        print(f"session-end-capture: {exc}", file=sys.stderr)
+        inbox = (args.data_dir or workspace_root(args.workspace) / "assistant" / ".hooks") / INBOX_NAME
+        record = None
+        if not args.disabled and not args.prune:
+            event = json.loads(args.input.read_text(encoding="utf-8")) if args.input else json.load(sys.stdin)
+            transcript, sid = args.transcript or event.get("transcript_path"), event.get("session_id")
+            if transcript and isinstance(sid, str) and sid:
+                try:
+                    pair = last_pair(transcript)
+                except OSError:
+                    pair = None
+                if pair:
+                    record = {"ts": pair[2], "session_id": sid, "last_user": pair[0], "last_assistant": pair[1]}
+        update_inbox(inbox, record, retention_days=args.retention_days,
+                     max_records=args.max_records, preview_chars=args.preview_chars)
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+        if args.verbose or args.prune:
+            print(f"session-end-capture: {exc}", file=sys.stderr)
+        return int(args.prune)  # A hook error must not block session exit.
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
