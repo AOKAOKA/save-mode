@@ -61,9 +61,14 @@ def read_input(path: str | None) -> dict:
 
 
 def tail_bytes(path: Path, limit: int = 512 * 1024) -> str:
-    data = path.read_bytes()
-    if len(data) > limit:
-        data = data[-limit:]
+    with path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        if size > limit:
+            handle.seek(size - limit)
+        else:
+            handle.seek(0)
+        data = handle.read()
     return data.decode("utf-8", errors="ignore")
 
 
@@ -97,6 +102,7 @@ def last_texts(transcript: str | None) -> tuple[str, str]:
         return "", ""
     last_user = ""
     last_assistant = ""
+    last_prompt = ""
     for line in tail_bytes(path).splitlines():
         line = line.strip()
         if not line:
@@ -106,6 +112,11 @@ def last_texts(transcript: str | None) -> tuple[str, str]:
         except Exception:
             continue
         kind = obj.get("type")
+        if kind == "last-prompt":
+            value = obj.get("lastPrompt")
+            if isinstance(value, str) and value.strip():
+                last_prompt = value
+            continue
         if kind not in ("user", "assistant"):
             continue
         text = redact(compact(message_text(obj.get("message")), 4000))
@@ -115,6 +126,8 @@ def last_texts(transcript: str | None) -> tuple[str, str]:
             last_user = text
         else:
             last_assistant = text
+    if not last_user and last_prompt:
+        last_user = redact(compact(last_prompt, 4000))
     return compact(last_user), compact(last_assistant)
 
 
