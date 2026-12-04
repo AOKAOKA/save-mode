@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import select
 import sys
 from pathlib import Path
 
@@ -34,6 +35,21 @@ def parse_ts(value: object) -> float:
         return 0.0
 
 
+def read_hook_payload() -> dict:
+    """Read the SessionStart payload without blocking when stdin is empty."""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+        if not ready:
+            return {}
+        raw = sys.stdin.read()
+        data = json.loads(raw) if raw.strip() else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
@@ -42,6 +58,7 @@ def main() -> int:
     inbox = data_dir / INBOX_NAME
     if not inbox.is_file():
         return 0
+    current_sid = str(read_hook_payload().get("session_id") or "")
     last_seen = 0.0
     marker = data_dir / "last-seen"
     if marker.is_file():
@@ -54,6 +71,8 @@ def main() -> int:
         try:
             record = json.loads(line)
         except Exception:
+            continue
+        if current_sid and str(record.get("session_id") or "") == current_sid:
             continue
         if parse_ts(record.get("ts")) > last_seen:
             pending += 1
