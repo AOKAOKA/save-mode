@@ -14,7 +14,7 @@
 
 存档模式不追求让单个会话无限长，而是把跨会话需要的状态外置到文件：
 
-- **规则文件**：告诉助手每次开场先读交接条、阶段完成就写回；
+- **规则文件**：告诉助手续接时读交接条、阶段完成就写回；
 - **交接条**：记录当前主线、进行中、最近决定、待办、坑、指针；
 - **记忆库**：一文件一事实，索引一行一条；
 - **人格卡**：正文归你，AI 只能在补丁区追加。
@@ -41,7 +41,8 @@ save-mode/
 ├── README.md
 ├── LICENSE
 ├── docs/
-│   └── guide.md          # 完整实现指南
+│   ├── guide.md          # 完整实现指南
+│   └── reliability.md    # 版本化存档与可选钩子
 ├── templates/            # 可复制的空白骨架
 │   ├── CLAUDE.md
 │   ├── assistant/
@@ -52,67 +53,29 @@ save-mode/
 │       ├── MEMORY.md
 │       └── example.md
 └── hooks/                # 可选的自动化脚本
-    ├── handoff-inject.py
-    ├── memory-index-sync.py
-    ├── session-start-context.py
-    ├── session-end-capture.py
-    └── session-ack.py
+    ├── settings.example.json
+    ├── handoff-store.py
+    ├── memory-find.py
+    ├── selftest.py
+    └── …
 ```
 
 ## 钩子（可选）
 
-`hooks/` 里是给 Claude Code 用的会话钩子脚本：
+使用 Claude Code 时，可把 `hooks/` 整体复制到工作区，把[配置示例](hooks/settings.example.json)合并到工作区的 `.claude/settings.local.json` 或 `.claude/settings.json`。脚本只依赖 Python 3.10+ 标准库；并发写入使用 POSIX 文件锁。无需启用钩子也能使用基础版。
 
-| 脚本 | 作用 |
-|---|---|
-| `handoff-inject.py` | 注入交接条，带 120 行 / 12KB 硬上限 |
-| `memory-index-sync.py` | 给记忆索引补缺失条目，只增不改 |
-| `session-start-context.py` | 提示有几条未归档会话 |
-| `session-end-capture.py` | 会话结束时捕获交接素材（脱敏后写入 JSONL） |
-| `session-ack.py` | 标记已处理 |
+- **按需读档**：开场只给一行路径。明确续接且未确认读档成功时提醒一次，不拦截回复。
+- **版本化保存**：锁内检查当前版本、备份旧档并原子写入；有冲突先合并，再保存。
+- **项目记忆**：按选定项目查关键词；索引巡检区分结构错误与整理建议。
+- **会话预览**：可单独启用短期留存，不默认捕获对话片段。
 
-在项目的 `.claude/settings.json` 里配置：
-
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I ./hooks/memory-index-sync.py; f=./assistant/HANDOFF.md; [ -f \"$f\" ] && { echo '## 上次交接'; echo; python3 -I ./hooks/handoff-inject.py --file \"$f\"; }",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I ./hooks/session-end-capture.py",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-### 先验证它真的跑了
-
-**配了不等于跑了。** 开一个新会话，问助手「你这次开场有没有收到 `## 上次交接`」。没有就检查配置层级、客户端是否屏蔽项目配置、命令能否手动执行。
-
-部分 Claude Code 发行版会用 `--setting-sources ""` 启动，用户级和项目级钩子、`CLAUDE.md` 全部不加载。这种情况不要继续折腾钩子，把「开场先读交接条」写进你能控制的规则位置，靠协议手动读，一样能用。
+详见[增强版接入和使用说明](docs/reliability.md)。开新会话可确认是否收到 `[Save Mode]` 路径提示；若客户端禁用项目钩子，仍可手动读档并使用版本化保存。`python3 -I hooks/selftest.py` 可离线跑回归测试。
 
 ## 维护规则
 
 - 交接条控制在 120 行 / 12KB 以内，旧内容移到归档；
 - 记忆索引一行一句话，过时的合并或删除；
-- 同一时间只开一个会话写交接条，避免并发覆盖；
+- 未启用版本化存档时，只让一个会话写交接条；启用后，所有写入者走存档入口；
 - 人格卡只追加补丁，改正文先确认。
 
 ## 适用与不适用

@@ -1,21 +1,17 @@
-# 钩子脚本
+# 可选钩子与工具 / Optional hooks and tools
 
-给 Claude Code 用的可选自动化。Python 3.8+，只用标准库。
+这些脚本使用 Python 3.10+ 标准库。写入状态、存档和备份的命令需要 POSIX 文件锁（例如 Linux、macOS、Android 或 WSL）。工具和辅助模块要一起复制；[安装说明](../docs/reliability.md)和[配置示例](settings.example.json)在这里集中维护。
 
-## 用法
+| 工具 | 用途 |
+|---|---|
+| `session-start-pointer.py` | 只提示一行交接条路径，已提示的会话恢复时不重复，压缩后重提 |
+| `protocol-check.py` | 有明确续接请求、但未确认读档成功时，在 Stop 提醒一次，不拦截回复 |
+| `handoff-store.py` | 读版本、带版本校验保存、查看备份、恢复；`guard` 拒绝编辑工具直接写交接条 |
+| `memory-find.py` | 按项目或共享索引查关键词，只返回命中条目的路径 |
+| `memory-lint.py` | 只读巡检；`--strict` 对结构错误失败，超长或陈旧只提醒 |
+| `memory-index-sync.py` | 手动补索引，保留现有内容；`--dry-run` 只预览 |
+| `session-end-capture.py` | 单独启用的会话尾部预览，有条数、长度和保留期限，可关闭 |
+| `session-start-context.py` / `session-ack.py` | 按需查看待阅数量、标记已阅；不注入对话片段 |
+| `handoff-inject.py` | 可选的有界正文导出；使用单行路径时不要同时启用 |
 
-在项目 `.claude/settings.json` 里配置 `SessionStart` / `SessionEnd`，命令示例见根目录 README。
-
-## 脚本
-
-- `handoff-inject.py --file <HANDOFF.md> [--max-lines 120] [--max-bytes 12000]`：注入交接条，先按行截断再按字节截断，保证输出是合法 UTF-8。
-- `memory-index-sync.py [--memory-dir DIR] [--index FILE] [--dry-run]`：扫描记忆 frontmatter，给索引补缺失行；只增不改。
-- `session-start-context.py --data-dir DIR`：有未归档记录时输出一行提示。
-- `session-end-capture.py --data-dir DIR`：读取会话记录尾部，提取最后一条用户/助手文本，脱敏后写入 JSONL；异常路径一律 exit 0。
-- `session-ack.py --data-dir DIR`：更新 last-seen。
-
-## 注意
-
-- 钩子失败不应阻止会话退出；
-- 不修改原始会话记录；
-- 先验证钩子真的执行了，再依赖它。
+使用 `python3 -I hooks/selftest.py` 运行离线回归。这不是现有 CI 的一部分。不同宿主的钩子支持有差异，请先开新会话验证配置生效。

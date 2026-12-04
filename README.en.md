@@ -14,7 +14,7 @@ Large context windows have hard limits, and automatic summarization is lossy. Lo
 
 Save Mode does not try to make one session infinite. It moves cross-session state into plain files:
 
-- **Rules file** — tells the assistant to read the handoff at the start and write back when a stage is done;
+- **Rules file** — tells the assistant to read the handoff when resuming work and write back when a stage is done;
 - **Handoff** — current focus, work in progress, recent decisions, todos, pitfalls, pointers;
 - **Memory** — one fact per file, one line per entry in an index;
 - **Persona card** — the body belongs to you; the AI may only append patches.
@@ -42,7 +42,8 @@ save-mode/
 ├── README.en.md
 ├── LICENSE
 ├── docs/
-│   └── guide.md          # full implementation guide (Chinese)
+│   ├── guide.md          # full implementation guide (Chinese)
+│   └── reliability.md    # versioned handoffs and optional hooks (Chinese)
 ├── templates/            # copy-ready skeleton
 │   ├── CLAUDE.md
 │   ├── assistant/
@@ -53,67 +54,29 @@ save-mode/
 │       ├── MEMORY.md
 │       └── example.md
 └── hooks/                # optional automation
-    ├── handoff-inject.py
-    ├── memory-index-sync.py
-    ├── session-start-context.py
-    ├── session-end-capture.py
-    └── session-ack.py
+    ├── settings.example.json
+    ├── handoff-store.py
+    ├── memory-find.py
+    ├── selftest.py
+    └── …
 ```
 
 ## Hooks (optional)
 
-`hooks/` contains optional Claude Code session hooks:
+For Claude Code, copy the entire `hooks/` directory into your workspace and merge the [example settings](hooks/settings.example.json) into the workspace's `.claude/settings.local.json` or `.claude/settings.json`. The scripts use only the Python 3.10+ standard library; concurrent writes require POSIX file locks (Linux, macOS, Android, or WSL). The basic workflow still works without hooks.
 
-| Script | Purpose |
-|---|---|
-| `handoff-inject.py` | Inject the handoff with a hard 120-line / 12KB cap |
-| `memory-index-sync.py` | Add missing memory-index entries; never deletes or rewrites |
-| `session-start-context.py` | Print a one-line notice when unarchived sessions exist |
-| `session-end-capture.py` | Capture handoff material at session end (redacted, JSONL) |
-| `session-ack.py` | Mark the inbox as processed |
+- **Read on demand:** startup emits one path, not the handoff body. An explicit request to resume without a confirmed read gets one nonblocking reminder.
+- **Versioned saves:** compare the expected revision, back up the previous contents, then atomically replace the handoff under one lock. On conflict, reread and merge before saving again.
+- **Scoped memory:** search the selected project's index by keyword. Index lint separates structural errors from advisory length and age warnings.
+- **Session previews:** short-lived previews are opt-in; the example does not collect conversation excerpts.
 
-Configure them in `.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I ./hooks/memory-index-sync.py; f=./assistant/HANDOFF.md; [ -f \"$f\" ] && { echo '## Last handoff'; echo; python3 -I ./hooks/handoff-inject.py --file \"$f\"; }",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I ./hooks/session-end-capture.py",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-### Verify it actually runs
-
-**Configured is not the same as executed.** Start a new session and ask the assistant: "Did you receive a `## Last handoff` block at the start?" If not, check the settings scope, whether your client disables project config, and whether the command runs manually.
-
-Some Claude Code distributions start with `--setting-sources ""`, which disables user-level and project-level hooks and `CLAUDE.md`. In that case, put "read the handoff at the start" into whatever instruction channel you control; manual reading works just as well.
+See the [setup and usage guide](docs/reliability.md) (Chinese) for save/restore commands, memory scopes, and preview retention. Start a new session to check for a `[Save Mode]` path hint. If your client disables project hooks, you can still read the handoff and run the save command manually. Run `python3 -I hooks/selftest.py` for offline regression tests.
 
 ## Maintenance
 
 - Keep the handoff under 120 lines / 12KB; move old entries to the archive;
 - Keep each memory-index line to one sentence; merge or delete stale memories;
-- Only one session should write the handoff at a time;
+- Without versioned saves, let only one session write the handoff at a time. When using the store, route all handoff writes through it;
 - Persona card: append patches only; ask before editing the body.
 
 ## License

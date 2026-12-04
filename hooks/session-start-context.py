@@ -14,8 +14,10 @@ import select
 import sys
 from pathlib import Path
 
-WORKSPACE = Path(__file__).resolve().parents[2]
-DEFAULT_DATA_DIR = WORKSPACE / "assistant" / ".hooks"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from save_mode_state import read_rows, workspace_root
+
 INBOX_NAME = "session-inbox.jsonl"
 
 
@@ -31,7 +33,7 @@ def parse_ts(value: object) -> float:
         pass
     try:
         return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (OSError, OverflowError, ValueError):
         return 0.0
 
 
@@ -51,36 +53,29 @@ def read_hook_payload() -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path)
+    parser.add_argument("--data-dir", type=Path)
     args = parser.parse_args()
-    data_dir = Path(args.data_dir).resolve()
+    data_dir = (args.data_dir or workspace_root(args.workspace) / "assistant" / ".hooks").resolve()
     inbox = data_dir / INBOX_NAME
-    if not inbox.is_file():
-        return 0
-    current_sid = str(read_hook_payload().get("session_id") or "")
-    last_seen = 0.0
     marker = data_dir / "last-seen"
-    if marker.is_file():
-        last_seen = parse_ts(marker.read_text(encoding="utf-8", errors="ignore").strip())
-    pending = 0
-    for line in inbox.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    try:
         try:
-            record = json.loads(line)
-        except Exception:
-            continue
-        if current_sid and str(record.get("session_id") or "") == current_sid:
-            continue
-        if parse_ts(record.get("ts")) > last_seen:
-            pending += 1
+            last_seen = parse_ts(marker.read_text(encoding="utf-8", errors="replace"))
+        except FileNotFoundError:
+            last_seen = 0.0
+        current_sid = str(read_hook_payload().get("session_id") or "")
+        pending = 0
+        for record in read_rows(inbox):
+            if current_sid and str(record.get("session_id") or "") == current_sid:
+                continue
+            if parse_ts(record.get("ts")) > last_seen:
+                pending += 1
+    except OSError:
+        return 0
     if pending:
-        print(
-            f"- 有 {pending} 条未归档的会话记录：{inbox}"
-            "（处理后可运行 session-ack.py）"
-        )
+        print(f"有 {pending} 条待查看的会话预览：{inbox}")
     return 0
 
 

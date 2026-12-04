@@ -1,0 +1,83 @@
+# 可选增强：版本化存档、按需读档与项目记忆
+
+最小版仍只靠规则和纯文本，不需要钩子。下面的增强适用于 Claude Code，使用 Python 3.10+ 标准库；文件锁要求 POSIX 环境（Linux、macOS、Android 或 WSL）。不需要联网或调用模型来运行脚本。
+
+## 接入
+
+1. 先按[基础指南](guide.md)安装模板。把仓库的 `hooks/` **整个目录**复制到工作区，辅助模块也要一起复制。
+2. 将[钩子示例](../hooks/settings.example.json)合并到工作区的 `.claude/settings.local.json` 或 `.claude/settings.json`，保留现有设置。首次使用也可直接复制示例。用单行路径时，移除原有的全文注入命令；不要同时配置两种开场。安装新版时，原先的 `PostToolUse` 交接条审计不要和新的存档入口混用。
+3. 在工作区开新会话：开场应只出现一行交接条路径。闲聊不应被提醒；明确说「继续上次任务」，助手应在需要时读交接条。版本化存档的工作区规则可参考[模板](../templates/CLAUDE.md)。如果宿主禁用了项目钩子，继续按规则手动读档，并在终端使用存档命令即可。
+4. 仓库的忽略规则不随模板自动复制。若目标工作区也是 Git 仓库，请把 `assistant/.hooks/`、`.claude/settings.local.json`、`.memory-index.lock` 和 `.save-mode-*` 加入原有的忽略规则，不要提交收件箱、备份、私有记忆或草稿。
+
+从目标工作区执行下面的示例。其他工作目录可以对存档和检索命令显式指定 `--workspace`。
+
+## 保存和恢复
+
+```sh
+python3 -I hooks/handoff-store.py read
+```
+
+第一行是包含 `revision` 的 JSON，后面是对应的 Markdown 正文。把正文复制到**独立草稿**后编辑，不要把第一行 JSON 写进草稿。每个写入者用不同的草稿；不要直接编辑共享交接条。用实际版本和草稿路径替换下面的占位符：
+
+```sh
+python3 -I hooks/handoff-store.py save --expect '<revision>' --from '<draft-path>'
+python3 -I hooks/handoff-store.py history
+python3 -I hooks/handoff-store.py restore --expect '<current-revision>' --version '<backup-version>'
+```
+
+- `save` 在同一把锁内核对版本、备份旧档并原子替换；正文相同会返回 `unchanged`，不制造新版本。正文须是非空 UTF-8，最多 120 行 / 12,000 字节。
+- **退出码 3**表示冲突，当前文件和草稿都不会被覆盖。重读最新正文、合并双方改动，再用新版本保存；不要只换版本号盲重试。
+- `history` 返回备份版本与路径。恢复也要核对当前版本和备份哈希，并备份恢复前的文件。若当前文件编码损坏，`read` 返回 `unreadable` 和当前版本，仍能用这个版本恢复完好的备份。备份不会自动清理。
+- 示例中的 `PreToolUse` 钩子拒绝 `Write`／`Edit`／`MultiEdit` 直接覆盖交接条，其他文件照常编辑。**它不是权限沙箱**：编辑器、普通 shell 重定向和没有挂钩子的客户端不会参与锁；所有写入者必须走同一个存档入口，才能保证互不覆盖。
+
+## 开场与续接检查
+
+`SessionStart` 只发一行指针，不注入正文，也不自动选择上一次的项目。对已提示过的会话不重复 `resume` 提示；`compact` 重发指针。新请求优先，确实续接或需要前情时才读。
+
+`Stop` 最多从 transcript 尾部读 **2 MiB**，只检查能确认边界的最新一轮。只有明确续接（如「继续上次任务」或 `continue where we left off`）且未确认读档成功时，才发一次**不拦截回复**的提示。普通闲聊不会提示。用调用 ID 匹配工具结果：未完成、失败或空读不算成功；结构化的存档回执单独标记为已保存、已恢复或未变化，不当作已读。任意 shell 读写不在检测范围。检查按用户轮次记录，压缩边界之前的读档不视为当前证据，不依赖需要在压缩时清理的全会话标记。最近 200 条相关检查写到 `assistant/.hooks/protocol/checks.jsonl`，不保存原文。
+
+## 项目记忆：选范围后查关键词
+
+项目代号只用小写字母、数字、连字符，比如 `release`。在 `assistant/project-memory/release/` 放该项目的索引和已确认的事实，每条事实一个文件；索引使用 `- [标题](note.md) — 一句话摘要`。项目索引引用同目录内的 Markdown 文件，不跨目录；外部 URL 可以做参考链接，但不会当作记忆文件。
+
+```sh
+python3 -I hooks/memory-find.py --project release 发布 窗口
+python3 -I hooks/memory-find.py --shared 部署
+python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --strict
+```
+
+检索标题、文件名和摘要，关键词须全部匹配，默认最多返回五个绝对路径。它不读取正文，也不自动扩查其他项目。`--shared` 和巡检默认优先使用工作区的 `memory/`，否则尝试 Claude 的项目记忆目录；可用 `--memory-dir` 显式指定。已有记忆不自动迁移。索引同步和巡检都按需手动跑，开场不会读、写或扫描索引。`--strict` 只因断链、漏索引、重复、必要元数据缺失等结构问题返回 1；超长、条目多和陈旧只是整理建议。
+
+## 会话预览（单独启用）
+
+如果需要会话尾部的短预览，将下面的项合并到现有设置的 `hooks` 对象；它**不在默认示例中**。
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/hooks/session-end-capture.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+默认保留最近 **7 天、最多 100 个会话、每段最多 600 字符**，每个会话只留最新的成对文本预览。用原答复时间计龄，不因反复关闭会话而延长。可以设置 `--retention-days`（1–30）、`--max-records`（1–200）、`--preview-chars`（1–1,200）。移除这条钩子，或在命令末尾加 `--disabled`，即可停止捕获。已有预览在下次捕获钩子运行（含 `--disabled`）或手动跑 `python3 -I hooks/session-end-capture.py --prune` 时裁剪；没有定时任务。使用自定义参数时，手动裁剪也传入相同参数。
+
+预览保存在 `assistant/.hooks/session-inbox.jsonl`，不自动注入模型或写入长期记忆。脱敏尽力而为，不能替代避免输入敏感数据。脚本不改写原始会话日志，也不修改旧版本留下的 `session-inbox.jsonl.1`；若曾产生旧归档请单独检查和清理。需要时可手动运行 `session-start-context.py` 查看待阅数量，`session-ack.py` 只标记已阅，不删除数据。
+
+## 本地验证
+
+```sh
+python3 -I hooks/selftest.py
+```
+
+自检只使用临时文件，覆盖并发保存与恢复、续接检查、项目检索隔离、巡检、预览留存和安装示例。独立于既有的 CI 冒烟检查，不需要连接 Claude 服务或提供密钥。
