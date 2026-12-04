@@ -14,4 +14,4 @@
 | `session-start-context.py` / `session-ack.py` | 按需查看待阅数量、标记已阅；不注入对话片段 |
 | `handoff-inject.py` | 可选的有界正文导出；使用单行路径时不要同时启用 |
 
-使用 `python3 -I hooks/selftest.py` 运行离线回归。这不是现有 CI 的一部分。不同宿主的钩子支持有差异，请先开新会话验证配置生效。
+使用 `python3 -I hooks/selftest.py` 运行离线回归；CI 也会跑这一步。不同宿主的钩子支持有差异，请先开新会话验证配置生效。

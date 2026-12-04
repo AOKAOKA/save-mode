@@ -80,4 +80,4 @@ python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --
 python3 -I hooks/selftest.py
 ```
 
-自检只使用临时文件，覆盖并发保存与恢复、续接检查、项目检索隔离、巡检、预览留存和安装示例。独立于既有的 CI 冒烟检查，不需要连接 Claude 服务或提供密钥。
+自检只使用临时文件，覆盖并发保存与恢复、续接检查、项目检索隔离、巡检、预览留存和安装示例；CI 会执行这份自检。不需要连接 Claude 服务或提供密钥。

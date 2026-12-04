@@ -315,6 +315,31 @@ class SaveModeTests(unittest.TestCase):
         self.run_script("session-ack.py")
         self.assertFalse(self.run_script("session-start-context.py"))
 
+    def test_capture_falls_back_to_last_prompt_row(self):
+        when = (self.now - timedelta(seconds=10)).isoformat()
+        write_rows(self.transcript, [
+            result("old", "..."),
+            call("Bash", "old"),
+            result("old", "..."),
+            {"type": "last-prompt", "lastPrompt": "last-prompt 问题"},
+            message("assistant", [{"type": "text", "text": "last-prompt 回复"}], timestamp=when),
+        ])
+        self.run_script("session-end-capture.py", event=self.event)
+        saved = read_rows(self.inbox)[0]
+        self.assertEqual(saved["last_user"], "last-prompt 问题")
+        self.assertEqual(saved["last_assistant"], "last-prompt 回复")
+
+    def test_start_context_ignores_current_session(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        write_rows(self.inbox, [
+            {"ts": "2026-12-04T00:00:00+00:00", "session_id": "current"},
+            {"ts": "2026-12-04T00:00:01+00:00", "session_id": "other-1"},
+            {"ts": "2026-12-04T00:00:02+00:00", "session_id": "other-2"},
+        ])
+        (self.state / "last-seen").write_text("2000-01-01T00:00:00+00:00\n", encoding="utf-8")
+        self.assertIn("有 2 条", self.run_script("session-start-context.py", event={"session_id": "current"}))
+        self.assertIn("有 3 条", self.run_script("session-start-context.py", event={"session_id": "unknown"}))
+
     def test_preview_retention_opt_out_and_no_overflow_archive(self):
         flags = ["--retention-days", 1, "--max-records", 1, "--preview-chars", 12]
         write_rows(self.transcript, self.reply("old", "never revived", 2 * 86400))

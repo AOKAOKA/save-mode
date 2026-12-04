@@ -38,3 +38,6 @@ jobs:
         run: |
           printf '# test\n\nhello handoff\n' > /tmp/handoff.md
           python hooks/handoff-inject.py --file /tmp/handoff.md --max-lines 120 --max-bytes 12000 | grep -q 'hello handoff'
+
+      - name: 钩子回归
+        run: python -I hooks/selftest.py
