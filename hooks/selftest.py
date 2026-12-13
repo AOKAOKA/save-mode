@@ -290,6 +290,71 @@ class SaveModeTests(unittest.TestCase):
         self.run_script("memory-index-sync.py")
         self.assertEqual(index.read_bytes(), after)
 
+    def test_handoff_prune_keeps_newest_versions(self):
+        store = self.state / "handoff-store" / "HANDOFF.md"
+        store.mkdir(parents=True)
+        for i in range(5):
+            path = store / f"v{i}.md"
+            path.write_text(f"version {i}\n", encoding="utf-8")
+            os.utime(path, (1_700_000_000 + i, 1_700_000_000 + i))
+        report = self.run_script("handoff-prune.py", "--dir", store, "--keep", 2, "--verbose")
+        self.assertIn("待删 3", report)
+        self.assertEqual(sorted(p.name for p in store.glob("*.md")), ["v3.md", "v4.md"])
+
+    def test_handoff_archive_moves_only_old_dated_entries(self):
+        self.handoff.write_text(
+            "# Handoff\n"
+            "## 最近决定\n"
+            "- 2000-01-01：old decision\n"
+            "- 2999-01-01：future decision\n"
+            "- undated note\n"
+            "## 最近踩过的坑\n"
+            "- 2000-01-02：old pitfall\n"
+            "## 其他\n"
+            "- 2000-01-03：other section\n", encoding="utf-8")
+        report = self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7, "--dry-run")
+        self.assertIn("将归档 2 条", report)
+        self.assertIn("old decision", self.handoff.read_text(encoding="utf-8"))
+        self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7)
+        kept = self.handoff.read_text(encoding="utf-8")
+        self.assertNotIn("old decision", kept)
+        self.assertNotIn("old pitfall", kept)
+        for text in ("future decision", "undated note", "other section"):
+            self.assertIn(text, kept)
+        archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
+        self.assertIn("old decision", archive)
+        self.assertIn("old pitfall", archive)
+
+    def test_memory_index_trim_dry_run_and_first_segment(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        index = mem / "MEMORY.md"
+        original = (
+            "- [Short](short.md) — keep me\n"
+            "- [Long](long.md) — first part；second part that should disappear\n"
+            "- [NoDesc](no.md)\n")
+        index.write_text(original, encoding="utf-8")
+        flags = ["--index", index, "--max-chars", 50]
+        self.run_script("memory-index-trim.py", *flags, "--dry-run")
+        self.assertEqual(index.read_text(encoding="utf-8"), original)
+        self.run_script("memory-index-trim.py", *flags)
+        self.assertEqual(index.read_text(encoding="utf-8").splitlines(), [
+            "- [Short](short.md) — keep me",
+            "- [Long](long.md) — first part",
+            "- [NoDesc](no.md)",
+        ])
+
+    def test_maintenance_is_workspace_scoped_and_backup_optional(self):
+        mem = self.workspace / "memory"
+        self.memory_entry(mem, "note.md")
+        (mem / "MEMORY.md").write_text("- [note](note.md) — note\n", encoding="utf-8")
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace,
+                                 "--backup", "--backup-dir", self.workspace / "backups")
+        self.assertIn("交接条：", report)
+        self.assertIn("未找到备份工具", report)
+        self.assertIn("结果：OK", report)
+        self.assertFalse((self.state / "handoff-store" / "HANDOFF.md").exists())
+
     def test_capture_redacts_and_dedupes_by_original_timestamp(self):
         first = self.reply('password="two words" <system-reminder>not a prompt</system-reminder>',
                            "Authorization: Bearer example-token", 90)
