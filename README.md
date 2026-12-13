@@ -55,6 +55,10 @@ save-mode/
 └── hooks/                # 可选的自动化脚本
     ├── settings.example.json
     ├── handoff-store.py
+    ├── handoff-archive.py
+    ├── handoff-prune.py
+    ├── memory-index-trim.py
+    ├── save-mode-maintenance.py
     ├── memory-find.py
     ├── selftest.py
     └── …
@@ -68,11 +72,13 @@ save-mode/
 - **版本化保存**：锁内检查当前版本、备份旧档并原子写入；有冲突先合并，再保存。
 - **项目记忆**：按选定项目查关键词；索引巡检区分结构错误与整理建议。
 - **会话预览**：可单独启用短期留存，不默认捕获对话片段。
+- **日常维护**：一条命令检查交接条余量、旧版本备份、记忆巡检、索引缺漏、待阅预览和备份年龄；可选用 `--archive` 按日期归档旧条目、`--backup` 接自己的备份脚本。
 
 详见[增强版接入和使用说明](docs/reliability.md)。开新会话可确认是否收到 `[Save Mode]` 路径提示；若客户端禁用项目钩子，仍可手动读档并使用版本化保存。`python3 -I hooks/selftest.py` 可离线跑回归测试。
 
 ## 维护规则
 
+- 日常维护跑 `python3 -I hooks/save-mode-maintenance.py`，把余量、备份、记忆、索引和预览一次查完；
 - 交接条控制在 120 行 / 12KB 以内，旧内容移到归档；
 - 记忆索引一行一句话，过时的合并或删除；
 - 未启用版本化存档时，只让一个会话写交接条；启用后，所有写入者走存档入口；

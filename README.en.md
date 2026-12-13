@@ -56,6 +56,10 @@ save-mode/
 └── hooks/                # optional automation
     ├── settings.example.json
     ├── handoff-store.py
+    ├── handoff-archive.py
+    ├── handoff-prune.py
+    ├── memory-index-trim.py
+    ├── save-mode-maintenance.py
     ├── memory-find.py
     ├── selftest.py
     └── …
@@ -69,11 +73,13 @@ For Claude Code, copy the entire `hooks/` directory into your workspace and merg
 - **Versioned saves:** compare the expected revision, back up the previous contents, then atomically replace the handoff under one lock. On conflict, reread and merge before saving again.
 - **Scoped memory:** search the selected project's index by keyword. Index lint separates structural errors from advisory length and age warnings.
 - **Session previews:** short-lived previews are opt-in; the example does not collect conversation excerpts.
+- **Routine maintenance:** one command checks handoff headroom, old store versions, memory lint, index gaps, pending previews, and backup age. Optionally archive dated entries with `--archive` or call your own backup script with `--backup`.
 
 See the [setup and usage guide](docs/reliability.md) (Chinese) for save/restore commands, memory scopes, and preview retention. Start a new session to check for a `[Save Mode]` path hint. If your client disables project hooks, you can still read the handoff and run the save command manually. Run `python3 -I hooks/selftest.py` for offline regression tests.
 
 ## Maintenance
 
+- Run `python3 -I hooks/save-mode-maintenance.py` for headroom, backups, memory lint, index drift, and previews in one pass;
 - Keep the handoff under 120 lines / 12KB; move old entries to the archive;
 - Keep each memory-index line to one sentence; merge or delete stale memories;
 - Without versioned saves, let only one session write the handoff at a time. When using the store, route all handoff writes through it;

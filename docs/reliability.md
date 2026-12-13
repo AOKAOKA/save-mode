@@ -74,10 +74,24 @@ python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --
 
 预览保存在 `assistant/.hooks/session-inbox.jsonl`，不自动注入模型或写入长期记忆。脱敏尽力而为，不能替代避免输入敏感数据。脚本不改写原始会话日志，也不修改旧版本留下的 `session-inbox.jsonl.1`；若曾产生旧归档请单独检查和清理。需要时可手动运行 `session-start-context.py` 查看待阅数量，`session-ack.py` 只标记已阅，不删除数据。
 
+## 日常维护
+
+```sh
+python3 -I hooks/save-mode-maintenance.py
+python3 -I hooks/save-mode-maintenance.py --archive --days 7
+python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools/save-mode-backup.py
+```
+
+- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 B 报错，低于 500 B 提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、待阅预览和备份年龄。
+- `handoff-archive.py` 只移动「最近决定」「最近踩过的坑」中带 `YYYY-MM-DD` 且早于 `--days` 的条目；通过版本校验保存，冲突退出 3，不覆盖其他会话的修改。先用 `--dry-run` 预览。
+- `handoff-prune.py` 按修改时间保留最近 N 个 store 版本，`--dry-run` 只打印将删除的文件。
+- `memory-index-trim.py` 把超长索引描述按 `；` 优先、`，` 其次截短，详细内容仍在记忆正文；默认 `--max-chars 140`，先跑 `--dry-run` 检查。
+- `--backup` 调用 `--backup-tool` 指定的 Python 脚本，并传入 `--workspace` 与 `--out`；找不到工具时只提醒。备份目录默认 `$SAVE_MODE_BACKUP_DIR`，否则 `<workspace>/backups`。上传由你自己的脚本负责，仓库不绑定具体云服务。
+
 ## 本地验证
 
 ```sh
 python3 -I hooks/selftest.py
 ```
 
-自检只使用临时文件，覆盖并发保存与恢复、续接检查、项目检索隔离、巡检、预览留存和安装示例；CI 会执行这份自检。不需要连接 Claude 服务或提供密钥。
+自检只使用临时文件，覆盖并发保存与恢复、续接检查、项目检索隔离、巡检、预览留存、维护入口与安装示例；CI 会执行这份自检。不需要连接 Claude 服务或提供密钥。
