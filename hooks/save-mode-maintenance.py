@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""存档模式维护入口：交接条余量、备份、记忆、预览、备份年龄。
+"""存档模式维护入口：交接条余量、备份、记忆、会话索引、预览、备份年龄。
 
 不绑定任何具体备份服务：`--backup` 调用 `--backup-tool` 指定的 Python 脚本，
 默认查找 `<workspace>/assistant/tools/save-mode-backup.py`；找不到时只提醒，
 不影响其余检查。备份目录默认 `$SAVE_MODE_BACKUP_DIR`，否则 `<workspace>/backups`。
 
+会话索引默认只在 `assistant/.hooks/sessions.db` 已存在时增量更新；首次使用先运行
+`python3 -I hooks/session-index.py`，或用 `--session-index` 显式创建。
+
 用法：
     python3 -I hooks/save-mode-maintenance.py
     python3 -I hooks/save-mode-maintenance.py --archive
     python3 -I hooks/save-mode-maintenance.py --backup --backup-tool tools/backup.py
+    python3 -I hooks/save-mode-maintenance.py --session-index
 """
 
 from __future__ import annotations
@@ -47,6 +51,8 @@ def main() -> int:
     parser.add_argument("--backup-dir", help="备份目录（默认 $SAVE_MODE_BACKUP_DIR 或 <workspace>/backups）")
     parser.add_argument("--backup-tool", help="生成备份的 Python 脚本（默认 <workspace>/assistant/tools/save-mode-backup.py）")
     parser.add_argument("--backup-max-age", type=int, default=7, help="备份超过多少天提醒")
+    parser.add_argument("--session-index", action="store_true", help="即使索引库尚不存在也创建会话索引")
+    parser.add_argument("--skip-session-index", action="store_true", help="跳过会话索引增量更新")
     parser.add_argument("--archive", action="store_true", help="运行交接条自动归档")
     parser.add_argument("--backup", action="store_true", help="调用备份工具生成新备份")
     args = parser.parse_args()
@@ -97,12 +103,25 @@ def main() -> int:
                         "--workspace", str(ws), "--dry-run"])
     print(f"索引同步：{out or err}")
 
-    # 6. 预览
+    # 6. 会话索引（增量；库存在或显式开启时）
+    index_db = ws / "assistant" / ".hooks" / "sessions.db"
+    if args.skip_session_index:
+        print("会话索引：已跳过")
+    elif args.session_index or index_db.is_file():
+        rc, out, err = run([sys.executable, "-I", str(HERE / "session-index.py"),
+                            "--workspace", str(ws)], timeout=300)
+        print(out or err or "会话索引：无输出")
+        if rc != 0:
+            warnings.append("会话索引更新失败")
+    else:
+        print("会话索引：未启用（先运行 hooks/session-index.py）")
+
+    # 7. 预览
     rc, out, err = run([sys.executable, "-I", str(HERE / "session-start-context.py"),
                         "--workspace", str(ws)])
     print(f"会话预览：{out or err or '无待阅'}")
 
-    # 7. 备份年龄 / 生成
+    # 8. 备份年龄 / 生成
     if args.backup:
         tool = Path(args.backup_tool) if args.backup_tool else ws / "assistant" / "tools" / "save-mode-backup.py"
         if not tool.is_file():

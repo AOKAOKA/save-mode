@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 
 INDEX_NAME = "MEMORY.md"
+COLD_INDEX_NAME = "MEMORY-INDEX.md"
+INDEX_NAMES = (INDEX_NAME, COLD_INDEX_NAME)
 ENTRY = re.compile(r"^\s*[-+*]\s+\[([^\]\n]+)\]\(([^)\n]+)\)(.*)$")
 LOCAL_FILE = re.compile(r"[^/\\:#()<>\x00-\x1f]+\.md")
 
@@ -18,6 +20,11 @@ def default_memory_dir(workspace):
     return config / "projects" / slug / "memory"
 
 
+def index_files(directory):
+    """Existing hot/cold index files, hot first."""
+    return [directory / name for name in INDEX_NAMES if (directory / name).is_file()]
+
+
 def index_entries(text):
     for line in text.splitlines():
         match = ENTRY.fullmatch(line)
@@ -25,7 +32,7 @@ def index_entries(text):
             continue
         title, target, description = match.groups()
         name = target.split("#", 1)[0].strip().removeprefix("./")
-        if LOCAL_FILE.fullmatch(name) and not name.startswith(".") and name != INDEX_NAME:
+        if LOCAL_FILE.fullmatch(name) and not name.startswith(".") and name not in INDEX_NAMES:
             yield title, name, description.strip().lstrip("—–-:").strip()
 
 

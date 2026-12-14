@@ -102,16 +102,29 @@ workspace/
 
 ```text
 memory/
-├── MEMORY.md          # 索引，一行一条
+├── MEMORY.md          # 热记忆：常驻规则/当前主线/偏好（建议 ≤3000 字）
+├── MEMORY-INDEX.md    # 冷索引：其余条目，不自动注入（可选）
 ├── project-notes.md   # 单条事实
 └── preferences.md     # 单条事实
 ```
 
-`MEMORY.md` 格式：
+**小规模先单索引**：只有 `MEMORY.md` 也能用，一行一条。索引超过约 100 行或 3000 字时，再拆成热/冷：
+
+- `MEMORY.md` 只留每次都要知道的事实；
+- 其余行移到 `MEMORY-INDEX.md`；它不会被自动注入，用 `memory-find.py --shared` 检索；
+- `memory-index-sync.py` 默认 `--target auto`：有冷索引写冷索引，否则写热索引。
+
+`MEMORY.md` 热记忆格式：
 
 ```markdown
 - [项目笔记](project-notes.md) — 一句话说明这条记的是什么
 - [我的偏好](preferences.md) — 一句话说明
+```
+
+`MEMORY-INDEX.md` 冷索引格式相同，一行一条：
+
+```markdown
+- [旧项目笔记](old-notes.md) — 一句话说明
 ```
 
 单条记忆文件格式：
@@ -136,6 +149,14 @@ metadata:
 - **一文件一事实**：同一件事更新已有文件，不要新建；
 - 索引一行一句话，别写长；
 - 密钥、密码、令牌不要写进记忆。
+
+常用命令：
+
+```sh
+python3 -I hooks/memory-find.py --shared 部署
+python3 -I hooks/memory-index-sync.py --dry-run
+python3 -I hooks/memory-lint.py --strict
+```
 
 ### 2.2 建人格卡（可选）
 
