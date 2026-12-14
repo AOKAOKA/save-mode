@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""把 MEMORY.md 中超长的描述压短，降低每请求固定 token。
+"""把冷索引中超长的描述压短，降低检索索引体积。
 
-只改 `- [标题](文件) — 描述` 里的描述部分；优先按「；」取第一段，其次按「，」
+默认处理 `MEMORY-INDEX.md`（不存在时回退到 `MEMORY.md`）。只改
+`- [标题](文件) — 描述` 里的描述部分；优先按「；」取第一段，其次按「，」
 拼接到上限。详细内容仍在各记忆文件正文里。
 
 用法：
@@ -23,7 +24,9 @@ LINE_RE = re.compile(r"^(- \[[^\]]+\]\([^)]+\) — )(.*)$")
 def default_index() -> Path:
     root = Path(__file__).resolve().parents[1]
     slug = str(root).replace("/", "-").replace(".", "-")
-    return Path.home() / ".claude" / "projects" / slug / "memory" / "MEMORY.md"
+    base = Path.home() / ".claude" / "projects" / slug / "memory"
+    cold = base / "MEMORY-INDEX.md"
+    return cold if cold.is_file() else base / "MEMORY.md"
 
 
 def trim(line: str, max_chars: int) -> str:

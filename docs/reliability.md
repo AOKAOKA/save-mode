@@ -48,6 +48,35 @@ python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --
 
 检索标题、文件名和摘要，关键词须全部匹配，默认最多返回五个绝对路径。它不读取正文，也不自动扩查其他项目。`--shared` 和巡检默认优先使用工作区的 `memory/`，否则尝试 Claude 的项目记忆目录；可用 `--memory-dir` 显式指定。已有记忆不自动迁移。索引同步和巡检都按需手动跑，开场不会读、写或扫描索引。`--strict` 只因断链、漏索引、重复、必要元数据缺失等结构问题返回 1；超长、条目多和陈旧只是整理建议。
 
+## 记忆热/冷分层（可选）
+
+- `memory/MEMORY.md` 是每会话注入的热记忆，建议 ≤3000 字；`memory/MEMORY-INDEX.md` 是冷索引，不自动注入。
+- `memory-find.py --shared` 同时搜两份；`memory-index-sync.py` 默认 `--target auto`：有冷索引写冷索引，否则写热索引；`--target hot/cold` 可强制。
+- `memory-lint.py` 在启用冷索引后把热记忆超预算算结构错误；单索引工作区只提醒。它还扫描不可见 Unicode/注入模式、近似重复，并让 `pinned: true` 的记忆不参与 stale 提醒。
+- 迁移：先备份 `memory/`，把原 `MEMORY.md` 复制为 `MEMORY-INDEX.md`，再把 `MEMORY.md` 精简为热记忆；跑一次 `memory-lint.py --strict`。
+
+## 会话检索（可选）
+
+先建索引：
+
+```sh
+python3 -I hooks/session-index.py
+```
+
+查询：
+
+```sh
+python3 -I hooks/session-search.py 关键词
+python3 -I hooks/session-search.py --sessions
+python3 -I hooks/session-search.py --role assistant 回滚
+python3 -I hooks/session-search.py --after 2026-12-13 --prefer-text PATCHED
+```
+
+- 索引只读 Claude JSONL；工具输出截断、`Write`/`Edit` 正文不入索引、落库前脱敏。
+- 库在 `assistant/.hooks/sessions.db`，权限 0600；不要放进共享目录、备份或仓库。
+- 首次需手动建库；之后 `save-mode-maintenance.py` 在库存在时自动增量，`--session-index` 可强制创建，`--skip-session-index` 可跳过。
+- `--prune-missing` 清理已删除 jsonl 的残留行；`--sessions` 列出会话；`--prefer-text` 让结论优先于工具输出。
+
 ## 会话预览（单独启用）
 
 如果需要会话尾部的短预览，将下面的项合并到现有设置的 `hooks` 对象；它**不在默认示例中**。
@@ -82,7 +111,7 @@ python3 -I hooks/save-mode-maintenance.py --archive --days 7
 python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools/save-mode-backup.py
 ```
 
-- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 B 报错，低于 500 B 提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、待阅预览和备份年龄。
+- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 B 报错，低于 500 B 提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时）、待阅预览和备份年龄。
 - `handoff-archive.py` 只移动「最近决定」「最近踩过的坑」中带 `YYYY-MM-DD` 且早于 `--days` 的条目；通过版本校验保存，冲突退出 3，不覆盖其他会话的修改。先用 `--dry-run` 预览。
 - `handoff-prune.py` 按修改时间保留最近 N 个 store 版本，`--dry-run` 只打印将删除的文件。
 - `memory-index-trim.py` 把超长索引描述按 `；` 优先、`，` 其次截短，详细内容仍在记忆正文；默认 `--max-chars 140`，先跑 `--dry-run` 检查。
@@ -94,4 +123,4 @@ python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools
 python3 -I hooks/selftest.py
 ```
 
-自检只使用临时文件，覆盖并发保存与恢复、续接检查、项目检索隔离、巡检、预览留存、维护入口与安装示例；CI 会执行这份自检。不需要连接 Claude 服务或提供密钥。
+自检只使用临时文件，覆盖并发保存与恢复、续接检查、项目检索隔离、热/冷记忆、会话索引与清理、巡检、预览留存、维护入口与安装示例；CI 会执行这份自检。不需要连接 Claude 服务或提供密钥。

@@ -52,6 +52,7 @@ save-mode/
 │   │   └── persona.md
 │   └── memory/
 │       ├── MEMORY.md
+│       ├── MEMORY-INDEX.md
 │       └── example.md
 └── hooks/                # optional automation
     ├── settings.example.json
@@ -71,17 +72,19 @@ For Claude Code, copy the entire `hooks/` directory into your workspace and merg
 
 - **Read on demand:** startup emits one path, not the handoff body. An explicit request to resume without a confirmed read gets one nonblocking reminder.
 - **Versioned saves:** compare the expected revision, back up the previous contents, then atomically replace the handoff under one lock. On conflict, reread and merge before saving again.
+- **Hot/cold memory:** keep `MEMORY.md` to always-on rules and current work; move the rest to a non-injected `MEMORY-INDEX.md` and search it on demand.
 - **Scoped memory:** search the selected project's index by keyword. Index lint separates structural errors from advisory length and age warnings.
+- **Session search:** an optional FTS5 index over Claude JSONL to recover past commands, errors, and decisions. Off by default.
 - **Session previews:** short-lived previews are opt-in; the example does not collect conversation excerpts.
-- **Routine maintenance:** one command checks handoff headroom, old store versions, memory lint, index gaps, pending previews, and backup age. Optionally archive dated entries with `--archive` or call your own backup script with `--backup`.
+- **Routine maintenance:** one command checks handoff headroom, old store versions, memory lint, index gaps, session index (when enabled), pending previews, and backup age. Optionally archive dated entries with `--archive` or call your own backup script with `--backup`.
 
 See the [setup and usage guide](docs/reliability.md) (Chinese) for save/restore commands, memory scopes, and preview retention. Start a new session to check for a `[Save Mode]` path hint. If your client disables project hooks, you can still read the handoff and run the save command manually. Run `python3 -I hooks/selftest.py` for offline regression tests.
 
 ## Maintenance
 
-- Run `python3 -I hooks/save-mode-maintenance.py` for headroom, backups, memory lint, index drift, and previews in one pass;
+- Run `python3 -I hooks/save-mode-maintenance.py` for headroom, backups, memory lint, index drift, session index, and previews in one pass;
 - Keep the handoff under 120 lines / 12KB; move old entries to the archive;
-- Keep each memory-index line to one sentence; merge or delete stale memories;
+- Keep each memory-index line to one sentence; keep hot memory under 3000 characters and merge or delete stale entries;
 - Without versioned saves, let only one session write the handoff at a time. When using the store, route all handoff writes through it;
 - Persona card: append patches only; ask before editing the body.
 

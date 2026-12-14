@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from save_mode_memory import INDEX_NAME, default_memory_dir, index_entries
+from save_mode_memory import INDEX_NAMES, default_memory_dir, index_entries
 from save_mode_state import workspace_root
 
 PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -21,23 +21,25 @@ def normalize(text):
 
 
 def search(directory, words, limit):
-    index = directory / INDEX_NAME
-    if index.is_symlink() or not index.is_file():
-        return []
-    with index.open("rb") as stream:
-        data = stream.read(MAX_INDEX_BYTES + 1)
-    if len(data) > MAX_INDEX_BYTES:
-        raise ValueError(f"index exceeds {MAX_INDEX_BYTES} bytes; split it: {index}")
+    """Search the hot index and the cold index; one hit per memory file."""
     hits = {}
-    for title, name, summary in index_entries(data.decode("utf-8")):
-        headline = normalize(f"{title} {name}")
-        line = f"{headline} {normalize(summary)}"
-        if not all(word in line for word in words):
+    for index_name in INDEX_NAMES:
+        index = directory / index_name
+        if index.is_symlink() or not index.is_file():
             continue
-        path = directory / name
-        if not path.is_symlink() and path.is_file():
-            rank = sum(word in headline for word in words)
-            hits[path] = max(hits.get(path, 0), rank)
+        with index.open("rb") as stream:
+            data = stream.read(MAX_INDEX_BYTES + 1)
+        if len(data) > MAX_INDEX_BYTES:
+            raise ValueError(f"index exceeds {MAX_INDEX_BYTES} bytes; split it: {index}")
+        for title, name, summary in index_entries(data.decode("utf-8")):
+            headline = normalize(f"{title} {name}")
+            line = f"{headline} {normalize(summary)}"
+            if not all(word in line for word in words):
+                continue
+            path = directory / name
+            if not path.is_symlink() and path.is_file():
+                rank = sum(word in headline for word in words)
+                hits[path] = max(hits.get(path, 0), rank)
     return sorted(hits, key=lambda path: (-hits[path], path.name))[:limit]
 
 

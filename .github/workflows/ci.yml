@@ -32,6 +32,7 @@ jobs:
           test -f templates/assistant/HANDOFF-archive.md
           test -f templates/assistant/persona.md
           test -f templates/memory/MEMORY.md
+          test -f templates/memory/MEMORY-INDEX.md
           test -f templates/memory/example.md
 
       - name: 注入脚本冒烟测试
