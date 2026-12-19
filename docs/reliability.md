@@ -51,7 +51,7 @@ python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --
 ## 记忆热/冷分层（可选）
 
 - `memory/MEMORY.md` 是每会话注入的热记忆，建议 ≤3000 字；`memory/MEMORY-INDEX.md` 是冷索引，不自动注入。
-- `memory-find.py --shared` 同时搜两份；`memory-index-sync.py` 默认 `--target auto`：有冷索引写冷索引，否则写热索引；`--target hot/cold` 可强制。
+- `memory-find.py --shared` 同时搜两份；`memory-index-sync.py` 默认 `--target auto`：有冷索引写冷索引，否则写热索引；`--target hot/cold` 可强制，`--prune` 清理对应记忆文件已不存在的索引行。
 - `memory-lint.py` 在启用冷索引后把热记忆超预算算结构错误；单索引工作区只提醒。它还扫描不可见 Unicode/注入模式、近似重复，并让 `pinned: true` 的记忆不参与 stale 提醒。
 - 迁移：先备份 `memory/`，把原 `MEMORY.md` 复制为 `MEMORY-INDEX.md`，再把 `MEMORY.md` 精简为热记忆；跑一次 `memory-lint.py --strict`。
 
@@ -70,12 +70,14 @@ python3 -I hooks/session-search.py 关键词
 python3 -I hooks/session-search.py --sessions
 python3 -I hooks/session-search.py --role assistant 回滚
 python3 -I hooks/session-search.py --after 2026-12-13 --prefer-text PATCHED
+python3 -I hooks/session-search.py --stats
+python3 -I hooks/session-search.py --any 关键词一 关键词二
 ```
 
-- 索引只读 Claude JSONL；工具输出截断、`Write`/`Edit` 正文不入索引、落库前脱敏。
+- 索引只读 Claude JSONL；工具输出默认截断 2048 字符、文本默认截断 4096 字符（`--max-tool-chars` / `--max-text-chars` 可调）、`Write`/`Edit` 正文不入索引、落库前脱敏。
 - 库在 `assistant/.hooks/sessions.db`，权限 0600；不要放进共享目录、备份或仓库。
 - 首次需手动建库；之后 `save-mode-maintenance.py` 在库存在时自动增量，`--session-index` 可强制创建，`--skip-session-index` 可跳过。
-- `--prune-missing` 清理已删除 jsonl 的残留行；`--sessions` 列出会话；`--prefer-text` 让结论优先于工具输出。
+- `--prune-missing` 清理已删除 jsonl 的残留行；`--sessions` 列出会话；`--stats` 查看索引数量、体积和最后索引时间；`--prefer-text` 让结论优先于工具输出；`--any` 改为匹配任一关键词。
 
 ## 会话预览（单独启用）
 
@@ -111,7 +113,7 @@ python3 -I hooks/save-mode-maintenance.py --archive --days 7
 python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools/save-mode-backup.py
 ```
 
-- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 B 报错，低于 500 B 提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时）、待阅预览和备份年龄。
+- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 B 报错，低于 500 B 提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时；超过 300 MB 会提醒可用 `--rebuild --max-tool-chars 2048 --max-text-chars 4096` 重建）、待阅预览和备份年龄。
 - `handoff-archive.py` 只移动「最近决定」「最近踩过的坑」中带 `YYYY-MM-DD` 且早于 `--days` 的条目；通过版本校验保存，冲突退出 3，不覆盖其他会话的修改。先用 `--dry-run` 预览。
 - `handoff-prune.py` 按修改时间保留最近 N 个 store 版本，`--dry-run` 只打印将删除的文件。
 - `memory-index-trim.py` 把超长索引描述按 `；` 优先、`，` 其次截短，详细内容仍在记忆正文；默认 `--max-chars 140`，先跑 `--dry-run` 检查。
