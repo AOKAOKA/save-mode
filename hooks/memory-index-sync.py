@@ -42,6 +42,7 @@ def main() -> int:
     parser.add_argument("--index", type=Path, help="explicit index file (overrides --target)")
     parser.add_argument("--target", choices=("auto", "cold", "hot"), default="auto",
                         help="auto: cold if MEMORY-INDEX.md exists, else hot; cold/hot: force")
+    parser.add_argument("--prune", action="store_true", help="remove index lines whose memory file is missing")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
@@ -64,6 +65,17 @@ def main() -> int:
             index_text = "" if args.dry_run else COLD_HEADER
         else:
             index_text = index.read_bytes().decode("utf-8")
+        dropped: list[str] = []
+        if args.prune:
+            kept_lines = []
+            for line in index_text.splitlines(keepends=True):
+                entries = list(index_entries(line))
+                if entries and any(not (memory_dir / name).is_file() for _, name, _ in entries):
+                    dropped.append(line.rstrip("\r\n"))
+                else:
+                    kept_lines.append(line)
+            if dropped:
+                index_text = "".join(kept_lines)
         known = set()
         for index_name in INDEX_NAMES:
             path = memory_dir / index_name
@@ -87,12 +99,15 @@ def main() -> int:
             additions.append(f"- [{name}]({path.name}) — {description}")
 
         if args.dry_run:
+            for line in dropped:
+                print("DROP " + line)
             for line in additions:
                 print("ADD " + line)
-            print(f"dry-run: {len(additions)} missing, {len(skipped)} skipped")
+            print(f"dry-run: {len(additions)} missing, {len(skipped)} skipped"
+                  + (f", {len(dropped)} to prune" if dropped else ""))
             return 0
 
-        if not additions and not creating:
+        if not additions and not dropped and not creating:
             if args.verbose:
                 print(f"memory-index-sync: no missing entries ({len(skipped)} skipped)", file=sys.stderr)
             return 0
@@ -102,9 +117,10 @@ def main() -> int:
         new_text = index_text + suffix + eol.join(additions) + (eol if additions else "")
         replace_bytes(index, new_text.encode("utf-8"))
         if args.verbose:
-            verb = "created" if creating else "appended"
+            verb = "created" if creating else "updated" if dropped else "appended"
             print(
-                f"memory-index-sync: {verb} {len(additions)} entries, skipped {len(skipped)}",
+                f"memory-index-sync: {verb} {len(additions)} entries, pruned {len(dropped)}, "
+                f"skipped {len(skipped)}",
                 file=sys.stderr,
             )
     return 0

@@ -74,7 +74,7 @@ For Claude Code, copy the entire `hooks/` directory into your workspace and merg
 - **Versioned saves:** compare the expected revision, back up the previous contents, then atomically replace the handoff under one lock. On conflict, reread and merge before saving again.
 - **Hot/cold memory:** keep `MEMORY.md` to always-on rules and current work; move the rest to a non-injected `MEMORY-INDEX.md` and search it on demand.
 - **Scoped memory:** search the selected project's index by keyword. Index lint separates structural errors from advisory length and age warnings.
-- **Session search:** an optional FTS5 index over Claude JSONL to recover past commands, errors, and decisions. Off by default.
+- **Session search:** an optional FTS5 index over Claude JSONL to recover past commands, errors, and decisions, with `--stats` index health and `--any` keyword matching. Off by default.
 - **Session previews:** short-lived previews are opt-in; the example does not collect conversation excerpts.
 - **Routine maintenance:** one command checks handoff headroom, old store versions, memory lint, index gaps, session index (when enabled), pending previews, and backup age. Optionally archive dated entries with `--archive` or call your own backup script with `--backup`.
 

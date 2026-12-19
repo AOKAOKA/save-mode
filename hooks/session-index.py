@@ -26,8 +26,8 @@ from save_mode_redact import redact
 from save_mode_state import lock, private_dir, workspace_root
 from save_mode_transcript import INTERNAL
 
-DEFAULT_MAX_TOOL = 8192
-DEFAULT_MAX_TEXT = 16384
+DEFAULT_MAX_TOOL = 2048
+DEFAULT_MAX_TEXT = 4096
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;

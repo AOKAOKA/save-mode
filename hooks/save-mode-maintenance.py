@@ -27,6 +27,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 MAX_BYTES = 12_000
 WARN_HEADROOM = 500
+SESSION_DB_WARN_MB = 300
 
 
 def run(cmd: list[str], timeout: int = 180) -> tuple[int, str, str]:
@@ -115,6 +116,13 @@ def main() -> int:
             warnings.append("会话索引更新失败")
     else:
         print("会话索引：未启用（先运行 hooks/session-index.py）")
+    if index_db.is_file():
+        size_mb = index_db.stat().st_size / 1024 / 1024
+        if size_mb > SESSION_DB_WARN_MB:
+            warnings.append(
+                f"会话索引 {size_mb:.1f} MB 超过 {SESSION_DB_WARN_MB} MB，"
+                "可用 session-index.py --rebuild --max-tool-chars 2048 --max-text-chars 4096 重建"
+            )
 
     # 7. 预览
     rc, out, err = run([sys.executable, "-I", str(HERE / "session-start-context.py"),

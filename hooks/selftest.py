@@ -289,6 +289,11 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(after, old + "- [note](release.md) — Release schedule\r\n".encode())
         self.run_script("memory-index-sync.py", "--index", index)
         self.assertEqual(index.read_bytes(), after)
+        with index.open("a", encoding="utf-8") as stream:
+            stream.write("- [Gone](gone.md) — missing\r\n")
+        self.assertIn("DROP ", self.run_script("memory-index-sync.py", "--index", index, "--prune", "--dry-run"))
+        self.run_script("memory-index-sync.py", "--index", index, "--prune")
+        self.assertNotIn("gone.md", index.read_text(encoding="utf-8"))
 
     def test_memory_hot_cold_split_search_and_sync_default(self):
         mem = self.workspace / "memory"
@@ -381,6 +386,12 @@ class SaveModeTests(unittest.TestCase):
                                               "--db", db, "--sessions", "--json"))
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["messages"], 4)
+        stats = json.loads(self.run_script("session-search.py", "--workspace", self.workspace,
+                                           "--db", db, "--stats", "--json"))
+        self.assertEqual(stats["messages"], 4)
+        self.assertEqual(stats["sessions"], 1)
+        self.assertEqual(len(json.loads(self.run_script("session-search.py", "--workspace", self.workspace,
+                                                        "--db", db, "--json", "--any", "PATCHED", "回滚"))), 3)
         path.unlink()
         out = self.run_script("session-index.py", "--workspace", self.workspace,
                               "--transcript-dir", transcripts, "--db", db, "--prune-missing")

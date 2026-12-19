@@ -66,7 +66,7 @@ def make_snippet(text, words, width=260):
     return ("…" if start else "") + " ".join(part.split()) + ("…" if end < len(text) else "")
 
 
-def hit_rows(conn, words, *, use_like, limit, session, role, after, before, prefer_text):
+def hit_rows(conn, words, *, use_like, limit, session, role, after, before, prefer_text, any_terms):
     filters, extra = [], []
     if session:
         filters.append("m.session_id = ?")
@@ -82,12 +82,14 @@ def hit_rows(conn, words, *, use_like, limit, session, role, after, before, pref
         extra.append(before)
     columns = "m.id, m.session_id, m.file, m.seq, m.role, m.ts, m.tool_name, m.content"
     if use_like:
-        where = ["m.content LIKE ? ESCAPE '\\'" for _ in words] + filters
+        likes = ["m.content LIKE ? ESCAPE '\\'" for _ in words]
+        where = [("(" + " OR ".join(likes) + ")") if any_terms else " AND ".join(likes)] + filters
         order = "(m.role = 'tool') ASC, m.ts DESC" if prefer_text else "m.ts DESC"
         sql = f"SELECT {columns} FROM messages m WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
         params = [f"%{escape_like(word)}%" for word in words] + extra + [limit]
     else:
-        match = " AND ".join('"' + word.replace('"', '""') + '"' for word in words)
+        joiner = " OR " if any_terms else " AND "
+        match = joiner.join('"' + word.replace('"', '""') + '"' for word in words)
         order = "(m.role = 'tool') ASC, rank" if prefer_text else "rank"
         sql = (f"SELECT {columns} FROM messages_fts JOIN messages m ON m.id=messages_fts.rowid "
                f"WHERE messages_fts MATCH ?" + (f" AND {' AND '.join(filters)}" if filters else "") +
@@ -118,7 +120,9 @@ def main():
     parser.add_argument("--before", help="YYYY-MM-DD or ISO time (Beijing when naive)")
     parser.add_argument("--context", type=int, default=1, help="neighbour rows on each side; 0 disables")
     parser.add_argument("--prefer-text", action="store_true", help="put user/assistant rows before tool output")
+    parser.add_argument("--any", action="store_true", help="match any keyword instead of all")
     parser.add_argument("--sessions", action="store_true", help="list indexed sessions instead of searching")
+    parser.add_argument("--stats", action="store_true", help="show index health instead of searching")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("terms", nargs="*")
     args = parser.parse_args()
@@ -126,12 +130,16 @@ def main():
         parser.error("--limit must be between 1 and 50")
     if not 0 <= args.context <= 5:
         parser.error("--context must be between 0 and 5")
+    if args.sessions and args.stats:
+        parser.error("--sessions 和 --stats 只能选一个")
+    if args.stats and (args.terms or args.session or args.role or args.after or args.before or args.prefer_text or args.any):
+        parser.error("--stats 不接受关键词或搜索过滤")
     if args.sessions and args.terms:
         parser.error("--sessions 不接受关键词")
     if args.sessions and (args.role or args.after or args.before):
         parser.error("--sessions 只支持 --session / --json")
-    if not args.sessions and not args.terms:
-        parser.error("enter at least one keyword or use --sessions")
+    if not (args.sessions or args.stats) and not args.terms:
+        parser.error("enter at least one keyword, --sessions, or --stats")
     words = " ".join(args.terms).split()
 
     workspace = workspace_root(args.workspace)
@@ -145,6 +153,31 @@ def main():
     conn = sqlite3.connect(db)
     try:
         conn.execute("PRAGMA query_only=ON")
+        if args.stats:
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0), MIN(ts), MAX(ts) FROM messages"
+            ).fetchone()
+            sessions = conn.execute("SELECT COUNT(DISTINCT session_id) FROM messages").fetchone()[0]
+            files, indexed_at = conn.execute("SELECT COUNT(*), MAX(indexed_at) FROM files").fetchone()
+            info = {
+                "path": str(db),
+                "size_mb": round(db.stat().st_size / 1024 / 1024, 1),
+                "sessions": sessions,
+                "messages": row[0],
+                "chars": row[1],
+                "first": datetime.fromtimestamp(row[2], BEIJING).strftime("%Y-%m-%d %H:%M:%S") if row[2] else None,
+                "last": datetime.fromtimestamp(row[3], BEIJING).strftime("%Y-%m-%d %H:%M:%S") if row[3] else None,
+                "files": files,
+                "last_indexed": datetime.fromtimestamp(indexed_at, BEIJING).strftime("%Y-%m-%d %H:%M:%S") if indexed_at else None,
+            }
+            if args.json:
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+            else:
+                print(f"索引：{info['path']}（{info['size_mb']} MB）")
+                print(f"会话：{sessions}   消息：{info['messages']}   字符：{info['chars'] / 1e6:.1f}M")
+                print(f"首条：{info['first'] or '—'}   末条：{info['last'] or '—'}")
+                print(f"文件：{files}   最后索引：{info['last_indexed'] or '—'}")
+            return 0
         if args.sessions:
             sql = ("SELECT session_id, COUNT(*), MIN(ts), MAX(ts), MIN(file) FROM messages"
                    + (" WHERE session_id = ?" if args.session else "")
@@ -171,17 +204,20 @@ def main():
         use_like = needs_like(words)
         try:
             rows = hit_rows(conn, words, use_like=use_like, limit=args.limit, session=args.session,
-                            role=args.role, after=after, before=before, prefer_text=args.prefer_text)
+                            role=args.role, after=after, before=before, prefer_text=args.prefer_text,
+                            any_terms=args.any)
         except sqlite3.OperationalError:
             if use_like:
                 raise
             use_like = True
             rows = hit_rows(conn, words, use_like=True, limit=args.limit, session=args.session,
-                            role=args.role, after=after, before=before, prefer_text=args.prefer_text)
+                            role=args.role, after=after, before=before, prefer_text=args.prefer_text,
+                            any_terms=args.any)
         if not rows and not use_like:
             use_like = True
             rows = hit_rows(conn, words, use_like=True, limit=args.limit, session=args.session,
-                            role=args.role, after=after, before=before, prefer_text=args.prefer_text)
+                            role=args.role, after=after, before=before, prefer_text=args.prefer_text,
+                            any_terms=args.any)
         hits = []
         for row in rows:
             _, session_id, file, seq, role, ts, tool_name, content = row
