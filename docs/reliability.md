@@ -32,7 +32,7 @@ python3 -I hooks/handoff-store.py restore --expect '<current-revision>' --versio
 
 ## 开场与续接检查
 
-`SessionStart` 只发一行指针，不注入正文，也不自动选择上一次的项目。对已提示过的会话不重复 `resume` 提示；`compact` 重发指针。新请求优先，确实续接或需要前情时才读。
+`SessionStart` 只发指针，不注入正文，也不自动选择上一次的项目。对已提示过的会话不重复 `resume` 提示；`compact` 重发指针。新请求优先，确实续接或需要前情时才读。若检测到存档备份超过 7 天未更新，指针后会追加一行提醒（备份目录取 `$SAVE_MODE_BACKUP_DIR`、`assistant/.hooks/backup-dir` 标记或 `<workspace>/backups`）。
 
 `Stop` 最多从 transcript 尾部读 **2 MiB**，只检查能确认边界的最新一轮。只有明确续接（如「继续上次任务」或 `continue where we left off`）且未确认读档成功时，才发一次**不拦截回复**的提示。普通闲聊不会提示。用调用 ID 匹配工具结果：未完成、失败或空读不算成功；结构化的存档回执单独标记为已保存、已恢复或未变化，不当作已读。任意 shell 读写不在检测范围。检查按用户轮次记录，压缩边界之前的读档不视为当前证据，不依赖需要在压缩时清理的全会话标记。最近 200 条相关检查写到 `assistant/.hooks/protocol/checks.jsonl`，不保存原文。
 
@@ -77,7 +77,7 @@ python3 -I hooks/session-search.py --any 关键词一 关键词二
 - 索引只读 Claude JSONL；工具输出默认截断 2048 字符、文本默认截断 4096 字符（`--max-tool-chars` / `--max-text-chars` 可调）、`Write`/`Edit` 正文不入索引、落库前脱敏。
 - 库在 `assistant/.hooks/sessions.db`，权限 0600；不要放进共享目录、备份或仓库。
 - 首次需手动建库；之后 `save-mode-maintenance.py` 在库存在时自动增量，`--session-index` 可强制创建，`--skip-session-index` 可跳过。
-- `--prune-missing` 清理已删除 jsonl 的残留行；`--sessions` 列出会话；`--stats` 查看索引数量、体积和最后索引时间；`--prefer-text` 让结论优先于工具输出；`--any` 改为匹配任一关键词。
+- `--prune-missing` 清理已删除 jsonl 的残留行；`--prune-older-than DAYS` 删除超过 N 天的消息并 VACUUM（用于控制库体积）；`--sessions` 列出会话；`--stats` 查看索引数量、体积和最后索引时间；`--prefer-text` 让结论优先于工具输出；`--any` 改为匹配任一关键词。
 
 ## 会话预览（单独启用）
 
@@ -113,11 +113,11 @@ python3 -I hooks/save-mode-maintenance.py --archive --days 7
 python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools/save-mode-backup.py
 ```
 
-- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 B 报错，低于 500 B 提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时；超过 300 MB 会提醒可用 `--rebuild --max-tool-chars 2048 --max-text-chars 4096` 重建）、待阅预览和备份年龄。
-- `handoff-archive.py` 只移动「最近决定」「最近踩过的坑」中带 `YYYY-MM-DD` 且早于 `--days` 的条目；通过版本校验保存，冲突退出 3，不覆盖其他会话的修改。先用 `--dry-run` 预览。
+- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 B 报错，低于 500 B 提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时；超过 300 MB 会提醒可用 `--rebuild --max-tool-chars 2048 --max-text-chars 4096` 重建，或用 `--prune-older-than DAYS` 清理过旧消息）、待阅预览和备份年龄。
+- `handoff-archive.py` 默认只移动「最近决定」「最近踩过的坑」中带 `YYYY-MM-DD` 且早于 `--days` 的条目；加 `--include-mainline`（`--backup` 同级的 `--archive` 默认带上）时，也会归档「当前主线」中标题带日期（`YYYY-MM-DD` 或 `MM-DD`，取起始日）且早于 `--mainline-days`（默认 14）的条目及其缩进子条目。通过版本校验保存，冲突退出 3，不覆盖其他会话的修改。先用 `--dry-run` 预览。
 - `handoff-prune.py` 按修改时间保留最近 N 个 store 版本，`--dry-run` 只打印将删除的文件。
 - `memory-index-trim.py` 把超长索引描述按 `；` 优先、`，` 其次截短，详细内容仍在记忆正文；默认 `--max-chars 140`，先跑 `--dry-run` 检查。
-- `--backup` 调用 `--backup-tool` 指定的 Python 脚本，并传入 `--workspace` 与 `--out`；找不到工具时只提醒。备份目录默认 `$SAVE_MODE_BACKUP_DIR`，否则 `<workspace>/backups`。上传由你自己的脚本负责，仓库不绑定具体云服务。
+- `--backup` 调用 `--backup-tool` 指定的 Python 脚本，并传入 `--workspace` 与 `--out`；找不到工具时只提醒。备份目录取值顺序：`--backup-dir` > `$SAVE_MODE_BACKUP_DIR` > `assistant/.hooks/backup-dir`（备份工具可写入实际输出目录）> `<workspace>/backups`。上传由你自己的脚本负责，仓库不绑定具体云服务。
 
 ## 本地验证
 

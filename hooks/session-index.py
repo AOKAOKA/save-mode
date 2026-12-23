@@ -227,6 +227,8 @@ def main():
     parser.add_argument("--rebuild", action="store_true", help="delete and rebuild the whole index")
     parser.add_argument("--prune-missing", action="store_true",
                         help="delete rows for transcripts that no longer exist")
+    parser.add_argument("--prune-older-than", type=int, default=0, metavar="DAYS",
+                        help="delete indexed messages older than DAYS days and VACUUM (0 = disabled)")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
@@ -270,6 +272,15 @@ def main():
                         conn.execute("DELETE FROM files WHERE path=?", (path,))
                         pruned += 1
                     conn.commit()
+                pruned_old = 0
+                if args.prune_older_than > 0:
+                    cutoff = time.time() - args.prune_older_than * 86400
+                    cursor = conn.execute(
+                        "DELETE FROM messages WHERE ts > 0 AND ts < ?", (cutoff,))
+                    pruned_old = max(0, cursor.rowcount)
+                    conn.commit()
+                    if pruned_old:
+                        conn.execute("VACUUM")
                 conn.execute("PRAGMA optimize")
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 rows = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
@@ -280,6 +291,7 @@ def main():
                       + (f"，本次 +{total_indexed} 条" if total_indexed else "，无新增")
                       + (f"，重复 {total_dups}" if total_dups else "")
                       + (f"，清理 {pruned} 个缺失文件" if pruned else "")
+                      + (f"，清理 {pruned_old} 条过旧消息" if pruned_old else "")
                       + (f"，缺失 {len(missing)} 个旧文件（--prune-missing 清理）" if missing and not pruned else ""))
             finally:
                 conn.close()

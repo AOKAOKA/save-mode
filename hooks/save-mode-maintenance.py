@@ -44,6 +44,22 @@ def latest_backup(backup_dir: Path) -> Path | None:
     return files[-1] if files else None
 
 
+def resolve_backup_dir(ws: Path, explicit: str | None) -> Path:
+    """备份目录顺序：--backup-dir > $SAVE_MODE_BACKUP_DIR > assistant/.hooks/backup-dir 标记 > <workspace>/backups。"""
+    if explicit:
+        return Path(explicit)
+    env = os.environ.get("SAVE_MODE_BACKUP_DIR")
+    if env:
+        return Path(env)
+    try:
+        text = (ws / "assistant" / ".hooks" / "backup-dir").read_text(encoding="utf-8").strip()
+        if text:
+            return Path(text)
+    except OSError:
+        pass
+    return ws / "backups"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--workspace", default=str(HERE.parent))
@@ -60,8 +76,7 @@ def main() -> int:
 
     ws = Path(args.workspace).resolve()
     handoff = ws / "assistant" / "HANDOFF.md"
-    backup_dir = Path(args.backup_dir) if args.backup_dir else Path(
-        os.environ.get("SAVE_MODE_BACKUP_DIR", str(ws / "backups")))
+    backup_dir = resolve_backup_dir(ws, args.backup_dir)
     errors = []
     warnings = []
 
@@ -83,7 +98,7 @@ def main() -> int:
     # 2. 自动归档
     if args.archive:
         rc, out, err = run([sys.executable, "-I", str(HERE / "handoff-archive.py"),
-                            "--workspace", str(ws), "--days", str(args.days)])
+                            "--workspace", str(ws), "--days", str(args.days), "--include-mainline"])
         print(f"自动归档：rc={rc} {out or err}")
 
     # 3. 备份清理
@@ -121,7 +136,8 @@ def main() -> int:
         if size_mb > SESSION_DB_WARN_MB:
             warnings.append(
                 f"会话索引 {size_mb:.1f} MB 超过 {SESSION_DB_WARN_MB} MB，"
-                "可用 session-index.py --rebuild --max-tool-chars 2048 --max-text-chars 4096 重建"
+                "可用 session-index.py --rebuild --max-tool-chars 2048 --max-text-chars 4096 重建，"
+                "或用 --prune-older-than DAYS 清理过旧消息"
             )
 
     # 7. 预览

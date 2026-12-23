@@ -57,6 +57,7 @@ class SaveModeTests(unittest.TestCase):
         self.env = {**os.environ, "CLAUDE_PROJECT_DIR": str(self.workspace),
                     "CLAUDE_CONFIG_DIR": str(self.workspace / "test-config")}
         self.env.pop("SAVE_MODE_PROTOCOL_CHECK", None)
+        self.env.pop("SAVE_MODE_BACKUP_DIR", None)
         self.event = {"cwd": str(self.workspace), "session_id": "fixture",
                       "transcript_path": str(self.transcript)}
         self.now = datetime.now(timezone.utc)
@@ -170,6 +171,24 @@ class SaveModeTests(unittest.TestCase):
         self.assertFalse(pointer("resume"))
         self.assertEqual(pointer("compact"), first)
         self.assertEqual(pointer("resume", "another-session"), first)
+
+    def test_pointer_backup_reminder_when_stale(self):
+        backups = self.workspace / "backups"
+        backups.mkdir()
+        old = backups / "save-mode-backup-old.tar.gz"
+        old.write_bytes(b"x")
+        old_ts = (self.now - timedelta(days=10)).timestamp()
+        os.utime(old, (old_ts, old_ts))
+        out = self.run_script("session-start-pointer.py",
+                              event={"source": "startup", "session_id": "remind-1"})
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("备份已", lines[1])
+        fresh = backups / "save-mode-backup-fresh.tar.gz"
+        fresh.write_bytes(b"x")
+        out = self.run_script("session-start-pointer.py",
+                              event={"source": "startup", "session_id": "remind-2"})
+        self.assertEqual(len(out.splitlines()), 1, out)
 
     def test_chat_and_stop_hook_active_do_not_remind(self):
         for prompt in ("你好", "resume?", "continue explaining this", "a fresh task"):
@@ -399,6 +418,34 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.run_script("session-search.py", "--workspace", self.workspace,
                                                     "--db", db, "--sessions", "--json")), [])
 
+    def test_session_index_prune_older_than(self):
+        transcripts = self.workspace / "transcripts"
+        transcripts.mkdir()
+        self.state.mkdir(parents=True, exist_ok=True)
+        db = self.state / "sessions.db"
+        old_ts = (self.now - timedelta(days=30)).isoformat()
+        new_ts = (self.now - timedelta(hours=1)).isoformat()
+
+        def row(uid, text, ts):
+            return {"type": "user", "sessionId": "s1", "timestamp": ts, "uuid": uid,
+                    "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+        (transcripts / "s1.jsonl").write_text(
+            json.dumps(row("u1", "old marker", old_ts), ensure_ascii=False) + "\n"
+            + json.dumps(row("u2", "new marker", new_ts), ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        self.run_script("session-index.py", "--workspace", self.workspace,
+                        "--transcript-dir", transcripts, "--db", db)
+        out = self.run_script("session-index.py", "--workspace", self.workspace,
+                              "--transcript-dir", transcripts, "--db", db,
+                              "--prune-older-than", "7")
+        self.assertIn("清理 1 条过旧消息", out)
+        self.assertEqual(json.loads(self.run_script(
+            "session-search.py", "--workspace", self.workspace, "--db", db, "--json", "old marker")), [])
+        hits = json.loads(self.run_script(
+            "session-search.py", "--workspace", self.workspace, "--db", db, "--json", "new marker"))
+        self.assertEqual(len(hits), 1)
+
     def test_handoff_prune_keeps_newest_versions(self):
         store = self.state / "handoff-store" / "HANDOFF.md"
         store.mkdir(parents=True)
@@ -433,6 +480,40 @@ class SaveModeTests(unittest.TestCase):
         archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
         self.assertIn("old decision", archive)
         self.assertIn("old pitfall", archive)
+
+    def test_handoff_archive_mainline_dated_blocks(self):
+        today = self.now.date()
+        old = today - timedelta(days=30)
+        fresh = today - timedelta(days=1)
+        old_md = f"{old.month}-{old.day}"
+        fresh_md = f"{fresh.month}-{fresh.day}"
+        self.handoff.write_text(
+            "# Handoff\n"
+            "## 当前主线\n"
+            f"- **旧项目（{old_md} 10:00，已完成）**：old mainline summary\n"
+            "  - **背景**：old detail line\n"
+            "\n"
+            f"- **新项目（{fresh_md} 10:00，进行中）**：fresh mainline\n"
+            "- **无日期项目**：undated mainline\n"
+            "## 其他\n"
+            "- 2000-01-03：other section\n", encoding="utf-8")
+        # 不加 --include-mainline 时不动主线
+        report = self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7, "--dry-run")
+        self.assertNotIn("old mainline", report)
+        report = self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7,
+                                 "--include-mainline", "--dry-run")
+        self.assertIn("将归档 1 条", report)
+        self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7,
+                        "--include-mainline")
+        kept = self.handoff.read_text(encoding="utf-8")
+        self.assertNotIn("old mainline", kept)
+        self.assertNotIn("old detail line", kept)
+        self.assertIn("fresh mainline", kept)
+        self.assertIn("undated mainline", kept)
+        self.assertIn("other section", kept)
+        archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
+        self.assertIn("old mainline summary", archive)
+        self.assertIn("old detail line", archive)
 
     def test_memory_index_trim_dry_run_and_first_segment(self):
         mem = self.workspace / "memory"
