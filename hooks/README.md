@@ -8,7 +8,7 @@
 | `protocol-check.py` | 有明确续接请求、但未确认读档成功时，在 Stop 提醒一次，不拦截回复 |
 | `handoff-store.py` | 读版本、带版本校验保存、查看备份、恢复；`guard` 拒绝编辑工具直接写交接条 |
 | `memory-find.py` | 按项目或共享索引查关键词（热索引 + 冷索引），只返回命中条目的路径 |
-| `memory-lint.py` | 只读巡检热/冷索引；`--strict` 对结构错误失败，启用冷索引后热记忆超过 3000 字算错误；安全扫描默认只提醒 |
+| `memory-lint.py` | 只读巡检热/冷索引；`--strict` 对结构错误失败，启用冷索引后热记忆超过 3000 字算错误；安全扫描默认只提醒；另输出独立的「整理建议」（流水账式「追加」段、超长正文、正文相似度 0.6～0.9 的合并候选对，跳过 `pinned`，不计入错误/警告、不影响 `--strict`，可用 `--advice-append-min`/`--advice-body-chars`/`--advice-dup-low` 调阈值或设 0 关闭；`--verbose` 或 `--advice` 打印前 15 条，`--json` 的 `advice` 字段含全部） |
 | `memory-index-sync.py` | 默认 `--target auto`：有冷索引写冷索引，否则写热索引；`--prune` 清理失效条目，`--dry-run` 只预览 |
 | `memory-index-trim.py` | 压缩冷索引里的超长描述；`--dry-run` 预览 |
 | `session-index.py` | 增量索引 Claude JSONL 到 `assistant/.hooks/sessions.db`（FTS5 trigram）；默认工具输出截断 2048 / 文本 4096 字符，落库前脱敏；`--rebuild` 重建，`--prune-missing` 清理已删除会话；库超过 300 MB 时维护会提醒 |

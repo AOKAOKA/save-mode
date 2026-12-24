@@ -4,6 +4,10 @@
 --strict fails on structural errors only (missing/unindexed files, duplicates,
 bad frontmatter, an over-budget hot index). Security findings are warnings
 unless --fail-on-security is given.
+
+`advice`（整理建议）是独立的第三类输出（流水账式「追加」段、超长正文、
+0.6～0.9 之间的正文重叠候选对，均跳过 pinned 记忆）：不写入 errors/warnings，
+不影响 --strict 退出码，供人工/AI 语义合并参考；脚本从不改写记忆正文。
 """
 
 import argparse
@@ -50,6 +54,15 @@ def _read(path):
         return stream.read().decode("utf-8", errors="ignore")
 
 
+def _body_of(text):
+    """去掉 YAML frontmatter，只留正文用于整理建议判断。"""
+    if text.startswith("---"):
+        m = re.match(r"\A---\s*\n.*?\n---\s*\n?", text, flags=re.S)
+        if m:
+            return text[m.end():]
+    return text
+
+
 def _tokens(text):
     text = unicodedata.normalize("NFKC", text).casefold()
     words = set(_WORD.findall(text))
@@ -76,8 +89,9 @@ def _is_pinned(fields):
 
 
 def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars, stale_days,
-         hot_limit=3000, dup_threshold=0.9):
-    errors, warnings = [], []
+         hot_limit=3000, dup_threshold=0.9, advice_append_min=2, advice_body_chars=3500,
+         advice_dup_low=0.6):
+    errors, warnings, advice = [], [], []
     hot_text = _read(index) if index.is_file() else ""
     if not index.is_file():
         errors.append(f"无法读取索引：{index}")
@@ -97,6 +111,7 @@ def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars,
     duplicates = sorted({name for counts in (hot_targets, cold_targets)
                          for name, count in counts.items() if count > 1})
     missing_frontmatter, unreadable, stale, pinned = [], [], [], []
+    body_tokens = {}
     security = _security_findings(index.name, hot_text) + _security_findings(cold_path.name, cold_text)
     cutoff = time.time() - stale_days * 86400
     for name in sorted(files):
@@ -111,11 +126,24 @@ def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars,
             continue
         if not fields.get("name") or not fields.get("description"):
             missing_frontmatter.append(name)
-        if _is_pinned(fields):
+        is_pinned = _is_pinned(fields)
+        if is_pinned:
             pinned.append(name)
         elif stale_days > 0 and mtime < cutoff:
             stale.append(name)
         security.extend(_security_findings(name, body))
+        plain = _body_of(body)
+        if not is_pinned:
+            if advice_append_min > 0 and plain.count("追加") >= advice_append_min:
+                advice.append(
+                    f"{name} 含 {plain.count('追加')} 处「追加」段，建议合并成当前生效规则（去掉过时流水账）"
+                )
+            if advice_body_chars > 0 and len(plain) > advice_body_chars:
+                advice.append(
+                    f"{name} 正文 {len(plain)} 字偏大（>{advice_body_chars}），建议压成结论并指向详细报告/归档"
+                )
+            if advice_dup_low > 0:
+                body_tokens[name] = _tokens(plain)
 
     long_lines = [n for n, line in enumerate(hot_lines, 1) if max_line_chars > 0 and len(line) > max_line_chars]
     cold_long_lines = [n for n, line in enumerate(cold_lines, 1)
@@ -169,6 +197,22 @@ def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars,
         for score, left, right in duplicate_pairs[:10]:
             warnings.append(f"近似重复：{left} ~ {right}（{score:.2f}）")
 
+    if advice_dup_low > 0 and body_tokens:
+        upper = dup_threshold if dup_threshold > 0 else 1.0
+        overlap_pairs = []
+        names = sorted(body_tokens)
+        for pos, left in enumerate(names):
+            for right in names[pos + 1:]:
+                a, b = body_tokens[left], body_tokens[right]
+                if not a or not b:
+                    continue
+                score = len(a & b) / len(a | b)
+                if advice_dup_low <= score < upper:
+                    overlap_pairs.append((score, left, right))
+        overlap_pairs.sort(reverse=True)
+        for score, left, right in overlap_pairs[:5]:
+            advice.append(f"疑似内容重叠可考虑合并：{left} ~ {right}（正文相似度 {score:.2f}）")
+
     return dict(index=str(index), cold_index=str(cold_path), memory_dir=str(memory_dir),
                 files=len(files), index_lines=len(hot_lines), cold_index_lines=len(cold_lines),
                 hot_chars=hot_chars, hot_limit=hot_limit, cold_chars=len(cold_text),
@@ -178,7 +222,7 @@ def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars,
                 too_many_lines=too_many_lines, cold_too_many_lines=cold_too_many_lines,
                 stale=stale, pinned=pinned, security_findings=security,
                 duplicate_pairs=[f"{a} ~ {b} ({score:.2f})" for score, a, b in duplicate_pairs[:10]],
-                errors=errors, warnings=warnings)
+                errors=errors, warnings=warnings, advice=advice)
 
 
 def main():
@@ -193,6 +237,10 @@ def main():
     parser.add_argument("--hot-limit", type=int, default=3000, help="hot index char budget; zero disables")
     parser.add_argument("--dup-threshold", type=float, default=0.9, help="near-duplicate Jaccard; zero disables")
     parser.add_argument("--fail-on-security", action="store_true", help="exit 1 when the security scan finds anything")
+    parser.add_argument("--advice-append-min", type=int, default=2, help="整理建议：正文含「追加」次数下限，0 关闭")
+    parser.add_argument("--advice-body-chars", type=int, default=3500, help="整理建议：正文字数上限，0 关闭")
+    parser.add_argument("--advice-dup-low", type=float, default=0.6, help="整理建议：正文重叠候选相似度下限（上限为 dup-threshold），0 关闭")
+    parser.add_argument("--advice", action="store_true", help="打印整理建议（--verbose 也会打印）")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--verbose", action="store_true")
@@ -202,11 +250,13 @@ def main():
     cold_index = args.cold_index.resolve() if args.cold_index else None
     result = lint(memory_dir, index, cold_index, max_index_lines=args.max_index_lines,
                   max_line_chars=args.max_line_chars, stale_days=args.stale_days,
-                  hot_limit=args.hot_limit, dup_threshold=args.dup_threshold)
-    errors, warnings = result["errors"], result["warnings"]
+                  hot_limit=args.hot_limit, dup_threshold=args.dup_threshold,
+                  advice_append_min=args.advice_append_min, advice_body_chars=args.advice_body_chars,
+                  advice_dup_low=args.advice_dup_low)
+    errors, warnings, advice = result["errors"], result["warnings"], result["advice"]
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    elif errors or warnings or args.verbose:
+    elif errors or warnings or args.verbose or args.advice:
         print(f"记忆巡检：热 {result['index_lines']} 行 / {result['hot_chars']} 字；"
               f"冷 {result['cold_index_lines']} 行；{result['files']} 个文件，"
               f"{len(errors)} 项错误，{len(warnings)} 项建议")
@@ -214,6 +264,11 @@ def main():
             for level, items in (("错误", errors), ("建议", warnings)):
                 for item in items:
                     print(f"- {level}：{item}")
+        if args.verbose or args.advice:
+            for item in advice[:15]:
+                print(f"- 整理建议：{item}")
+            if len(advice) > 15:
+                print(f"- 整理建议：……另有 {len(advice) - 15} 条（加 --json 查看全部 advice）")
     return int((args.strict and bool(errors)) or (args.fail_on_security and bool(result["security_findings"])))
 
 

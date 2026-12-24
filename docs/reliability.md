@@ -53,6 +53,7 @@ python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --
 - `memory/MEMORY.md` 是每会话注入的热记忆，建议 ≤3000 字；`memory/MEMORY-INDEX.md` 是冷索引，不自动注入。
 - `memory-find.py --shared` 同时搜两份；`memory-index-sync.py` 默认 `--target auto`：有冷索引写冷索引，否则写热索引；`--target hot/cold` 可强制，`--prune` 清理对应记忆文件已不存在的索引行。
 - `memory-lint.py` 在启用冷索引后把热记忆超预算算结构错误；单索引工作区只提醒。它还扫描不可见 Unicode/注入模式、近似重复，并让 `pinned: true` 的记忆不参与 stale 提醒。
+- 整理建议（`advice`）：`memory-lint.py` 还单独列出「整理建议」——正文含 ≥2 处「追加」的流水账段（`--advice-append-min`）、正文超 3500 字（`--advice-body-chars`）、正文相似度在 0.6～0.9 之间的合并候选对（`--advice-dup-low`，上限随 `--dup-threshold`）；三项均跳过 `pinned` 记忆，对应参数设 `0` 可关闭。`advice` 不写入 `errors`/`warnings`、不影响 `--strict` 退出码，脚本不改写记忆正文；`--verbose`（维护脚本默认带）或 `--advice` 打印前 15 条，`--json` 的 `advice` 字段含全部。
 - 迁移：先备份 `memory/`，把原 `MEMORY.md` 复制为 `MEMORY-INDEX.md`，再把 `MEMORY.md` 精简为热记忆；跑一次 `memory-lint.py --strict`。
 
 ## 会话检索（可选）

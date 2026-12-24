@@ -354,6 +354,46 @@ class SaveModeTests(unittest.TestCase):
         self.assertIn("unsafe.md", [item.split("：", 1)[0] for item in report["security_findings"]])
         self.assertNotIn("unsafe.md", report["stale"])
 
+    def test_memory_lint_advice_rules_do_not_fail_strict(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# 热记忆\n", encoding="utf-8")
+        (mem / "MEMORY-INDEX.md").write_text(
+            "- [App](appended.md) — 流水账条目\n- [FrontOnly](front-only.md) — 仅描述含关键词\n"
+            "- [Huge](huge.md) — 大文件条目\n- [SimA](sim-a.md) — 甲条目\n- [SimB](sim-b.md) — 乙条目\n"
+            "- [PinA](pin-a.md) — 置顶甲\n- [PinB](pin-b.md) — 置顶乙\n", encoding="utf-8")
+        (mem / "appended.md").write_text(
+            "---\nname: appended\ndescription: 追加\n---\n\n第一版。\n**后续追加**：改过一次。\n再追加一次。\n", encoding="utf-8")
+        (mem / "front-only.md").write_text(
+            "---\nname: front-only\ndescription: 追加追加追加\n---\n\n正文里只追加过一次。\n", encoding="utf-8")
+        (mem / "huge.md").write_text(
+            "---\nname: huge\ndescription: 大文件\n---\n\n" + "字" * 3600 + "\n", encoding="utf-8")
+        base = "".join(chr(0x4e00 + i) for i in range(300))
+        (mem / "sim-a.md").write_text(f"---\nname: sim-a\ndescription: 甲\n---\n\n{base[:100]}\n", encoding="utf-8")
+        (mem / "sim-b.md").write_text(f"---\nname: sim-b\ndescription: 乙\n---\n\n{base[:80]}{base[200:220]}\n", encoding="utf-8")
+        for name in ("pin-a.md", "pin-b.md"):
+            (mem / name).write_text(
+                f"---\nname: {name}\ndescription: 置顶\npinned: true\n---\n\n{base[:50]}\n", encoding="utf-8")
+
+        report = json.loads(self.run_script("memory-lint.py", "--json", "--strict"))
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["warnings"], [])
+        joined = "\n".join(report["advice"])
+        self.assertIn("appended.md 含 2 处「追加」", joined)
+        self.assertNotIn("front-only.md 含", joined)
+        self.assertIn("huge.md 正文", joined)
+        self.assertIn("sim-a.md ~ sim-b.md", joined)
+        self.assertNotIn("pin-a.md", joined)
+        # 摘要行不计入建议数；--verbose 打印出「整理建议」行
+        verbose = self.run_script("memory-lint.py", "--strict", "--verbose")
+        self.assertIn("0 项错误，0 项建议", verbose)
+        self.assertIn("- 整理建议：", verbose)
+        # 阈值全部设 0 时关闭建议
+        off = json.loads(self.run_script(
+            "memory-lint.py", "--json",
+            "--advice-append-min", "0", "--advice-body-chars", "0", "--advice-dup-low", "0"))
+        self.assertEqual(off["advice"], [])
+
     def test_session_index_incremental_search_and_redaction(self):
         transcripts = self.workspace / "transcripts"
         transcripts.mkdir()
