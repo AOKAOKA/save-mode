@@ -361,7 +361,7 @@ class SaveModeTests(unittest.TestCase):
         (mem / "MEMORY-INDEX.md").write_text(
             "- [App](appended.md) — 流水账条目\n- [FrontOnly](front-only.md) — 仅描述含关键词\n"
             "- [Huge](huge.md) — 大文件条目\n- [SimA](sim-a.md) — 甲条目\n- [SimB](sim-b.md) — 乙条目\n"
-            "- [PinA](pin-a.md) — 置顶甲\n- [PinB](pin-b.md) — 置顶乙\n", encoding="utf-8")
+            "- [PinA](pin-a.md) — 置顶\n- [PinB](pin-b.md) — 置顶\n", encoding="utf-8")
         (mem / "appended.md").write_text(
             "---\nname: appended\ndescription: 追加\n---\n\n第一版。\n**后续追加**：改过一次。\n再追加一次。\n", encoding="utf-8")
         (mem / "front-only.md").write_text(
@@ -391,7 +391,8 @@ class SaveModeTests(unittest.TestCase):
         # 阈值全部设 0 时关闭建议
         off = json.loads(self.run_script(
             "memory-lint.py", "--json",
-            "--advice-append-min", "0", "--advice-body-chars", "0", "--advice-dup-low", "0"))
+            "--advice-append-min", "0", "--advice-body-chars", "0", "--advice-dup-low", "0",
+            "--advice-index-drift", "0"))
         self.assertEqual(off["advice"], [])
 
     def test_session_index_incremental_search_and_redaction(self):
@@ -489,13 +490,18 @@ class SaveModeTests(unittest.TestCase):
     def test_handoff_prune_keeps_newest_versions(self):
         store = self.state / "handoff-store" / "HANDOFF.md"
         store.mkdir(parents=True)
+        names = []
         for i in range(5):
-            path = store / f"v{i}.md"
+            name = f"{i:064x}-{i:024x}.md"
+            names.append(name)
+            path = store / name
             path.write_text(f"version {i}\n", encoding="utf-8")
             os.utime(path, (1_700_000_000 + i, 1_700_000_000 + i))
+        (store / "notes.md").write_text("non-revision file must survive\n", encoding="utf-8")
         report = self.run_script("handoff-prune.py", "--dir", store, "--keep", 2, "--verbose")
         self.assertIn("待删 3", report)
-        self.assertEqual(sorted(p.name for p in store.glob("*.md")), ["v3.md", "v4.md"])
+        self.assertEqual(sorted(p.name for p in store.glob("*.md")),
+                         sorted(names[3:] + ["notes.md"]))
 
     def test_handoff_archive_moves_only_old_dated_entries(self):
         self.handoff.write_text(
@@ -540,11 +546,15 @@ class SaveModeTests(unittest.TestCase):
         # 不加 --include-mainline 时不动主线
         report = self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7, "--dry-run")
         self.assertNotIn("old mainline", report)
+        # 默认不推断裸 MM-DD（防跨年/截止日误搬），需显式 --allow-short-date
         report = self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7,
                                  "--include-mainline", "--dry-run")
+        self.assertNotIn("将归档", report)
+        report = self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7,
+                                 "--include-mainline", "--allow-short-date", "--dry-run")
         self.assertIn("将归档 1 条", report)
         self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7,
-                        "--include-mainline")
+                        "--include-mainline", "--allow-short-date")
         kept = self.handoff.read_text(encoding="utf-8")
         self.assertNotIn("old mainline", kept)
         self.assertNotIn("old detail line", kept)
@@ -554,6 +564,274 @@ class SaveModeTests(unittest.TestCase):
         archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
         self.assertIn("old mainline summary", archive)
         self.assertIn("old detail line", archive)
+
+    def test_session_inbox_ack_per_session_map_and_legacy(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {"ts": "2026-12-24T22:10:00+08:00", "session_id": "S1", "last_user": "q1", "last_assistant": "a1"},
+            {"ts": "2026-12-24T21:50:00+08:00", "session_id": "S2", "last_user": "q2", "last_assistant": "a2"},
+        ]
+        write_rows(self.inbox, rows)
+        marker = self.state / "last-seen"
+
+        # 只确认 S1：S2（时间戳更早）仍算待阅，不会被时间水位线吞掉
+        self.run_script("session-ack.py", "--session", "S1")
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(data["acked"], {"S1": rows[0]["ts"]})
+        self.assertIn("有 1 条", self.run_script("session-start-context.py", event={"session_id": "other"}))
+
+        # 确认全部后归零；随后 S2 新回复（新 ts）再次待阅
+        self.run_script("session-ack.py")
+        self.assertEqual(self.run_script("session-start-context.py", event={"session_id": "other"}).strip(), "")
+        rows[1]["ts"] = "2026-12-24T23:00:00+08:00"
+        write_rows(self.inbox, rows)
+        self.assertIn("有 1 条", self.run_script("session-start-context.py", event={"session_id": "other"}))
+
+        # --dry-run 不写，非法 --ts 拒绝并退出 1
+        before = marker.read_bytes()
+        self.run_script("session-ack.py", "--dry-run")
+        self.assertEqual(marker.read_bytes(), before)
+        self.run_script("session-ack.py", "--ts", "not-a-time", status=1)
+        self.assertEqual(marker.read_bytes(), before)
+
+        # 旧式 --ts 与旧式 ISO 文件仍兼容
+        self.run_script("session-ack.py", "--ts", "2000-01-01T00:00:00+00:00")
+        self.assertIn("有 2 条", self.run_script("session-start-context.py", event={"session_id": "other"}))
+
+    def test_redaction_covers_prefixed_env_jwt_and_tokens(self):
+        transcripts = self.workspace / "transcripts"
+        transcripts.mkdir()
+        db = self.state / "sessions.db"
+        secrets = [
+            "OPENAI_API_KEY=skprefixsecret123", "DB_PASSWORD=dbpasssecret456",
+            "CLIENT_SECRET=clientsecret789", 'MY_SECRET="mysecretvalue"',
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nSGVsbG8=\n-----END PGP PRIVATE KEY BLOCK-----",
+            "sk_live_abcdef123456", "rk_test_abcdef123456", "ASIAIOSFODNN7EXAMPLE",
+            "AIzaSyDaGmWKa4JsXZ123456", "xoxb-123456789012-abcdefghijkl",
+        ]
+        text = "\n".join(secrets)
+        write_rows(transcripts / "s1.jsonl", [
+            message("user", text, uuid="u1", timestamp="2026-12-20T00:00:00Z", sessionId="s1")
+        ])
+        self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
+        import sqlite3
+        content = "\n".join(r[0] for r in sqlite3.connect(db).execute("SELECT content FROM messages"))
+        for secret in ("skprefixsecret123", "dbpasssecret456", "clientsecret789", "mysecretvalue",
+                       "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "SGVsbG8=",
+                       "sk_live_abcdef123456", "ASIAIOSFODNN7EXAMPLE", "AIzaSyDaGmWKa4JsXZ123456"):
+            self.assertNotIn(secret, content, f"未脱敏：{secret}")
+
+    def test_session_index_fingerprints_detect_rewrite(self):
+        transcripts = self.workspace / "transcripts"
+        transcripts.mkdir()
+        self.state.mkdir(parents=True, exist_ok=True)
+        db = self.state / "sessions.db"
+        import sqlite3
+
+        def line(text, uid):
+            return message("user", text, uuid=uid, timestamp="2026-12-20T00:00:00Z", sessionId="s1")
+
+        base = json.dumps(line("AAAAA initial content here", "u1")) + "\n"
+        (transcripts / "s1.jsonl").write_text(base, encoding="utf-8")
+        self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
+        conn = sqlite3.connect(db)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(files)")}
+        self.assertTrue({"inode", "head_sig", "tail_sig"} <= cols)
+        conn.close()
+
+        # 等长原地改写 → 重置索引，不留旧文本
+        rewritten = base.replace("AAAAA", "BBBBB").replace('"u1"', '"u2"')
+        self.assertEqual(len(rewritten), len(base))
+        (transcripts / "s1.jsonl").write_text(rewritten, encoding="utf-8")
+        self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
+        contents = [r[0] for r in sqlite3.connect(db).execute("SELECT content FROM messages")]
+        self.assertTrue(any("BBBBB" in c for c in contents) and not any("AAAAA" in c for c in contents))
+
+        # 保留前缀但改尾部 uuid 后文件变大 → 也必须重扫，不漏新行
+        grown = json.dumps(line("BBBBB altered content here", "u2-longer")) + "\n" + \
+            json.dumps(line("CCCCC brand new tail row", "u3")) + "\n"
+        (transcripts / "s1.jsonl").write_text(grown, encoding="utf-8")
+        self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
+        conn = sqlite3.connect(db)
+        contents = [r[0] for r in conn.execute("SELECT content FROM messages")]
+        self.assertEqual(sum("CCCCC" in c for c in contents), 1)
+        conn.close()
+
+        # 纯追加 → 不重置（原有行 id 不变）
+        ids_before = [r[0] for r in sqlite3.connect(db).execute("SELECT id FROM messages ORDER BY id")]
+        with (transcripts / "s1.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(line("DDDDD appended only row", "u4")) + "\n")
+        self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
+        ids_after = [r[0] for r in sqlite3.connect(db).execute("SELECT id FROM messages ORDER BY id")]
+        self.assertEqual(ids_before, ids_after[:len(ids_before)])
+
+        # 老 schema（无指纹列）自动 ALTER 迁移，无需 --rebuild
+        legacy = self.state / "legacy.db"
+        conn = sqlite3.connect(legacy)
+        conn.execute("CREATE TABLE files(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime REAL NOT NULL, "
+                     "offset INTEGER NOT NULL, rows INTEGER NOT NULL DEFAULT 0, indexed_at REAL NOT NULL DEFAULT 0)")
+        conn.commit()
+        conn.close()
+        self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", legacy)
+        cols = {r[1] for r in sqlite3.connect(legacy).execute("PRAGMA table_info(files)")}
+        self.assertTrue({"inode", "head_sig", "tail_sig"} <= cols)
+
+    def test_session_search_punctuation_like_and_fts_no_rescan(self):
+        transcripts = self.workspace / "transcripts"
+        transcripts.mkdir()
+        self.state.mkdir(parents=True, exist_ok=True)
+        db = self.state / "sessions.db"
+        write_rows(transcripts / "s1.jsonl", [
+            message("user", "using deepseek-v4.1 today with zzzuniqueword", uuid="u1",
+                    timestamp="2026-12-20T00:00:00Z", sessionId="s1")
+        ])
+        self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
+        hits = json.loads(self.run_script("session-search.py", "--db", db, "--json", "deepseek-v4.1"))
+        self.assertEqual(len(hits), 1)
+        hits = json.loads(self.run_script("session-search.py", "--db", db, "--json", "zzzuniqueword"))
+        self.assertEqual(len(hits), 1)
+
+        # 纯字母数字词 0 命中：只查一次 FTS（use_like=False），不做 LIKE 全表回扫
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("session_search", HERE / "session-search.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        calls = []
+        original = module.hit_rows
+
+        def spy(conn, words, **kwargs):
+            calls.append(kwargs.get("use_like"))
+            return original(conn, words, **kwargs)
+
+        module.hit_rows = spy
+        import contextlib, io
+        old_argv = sys.argv
+        try:
+            sys.argv = ["session-search.py", "--db", str(db), "qqqqmissingtoken"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(), 0)
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(calls, [False])
+
+    def test_handoff_archive_emergency_blocks_and_rollback(self):
+        # SECTIONS 缩进子行整块移动
+        self.handoff.write_text(
+            "# Handoff\n## 最近决定\n- 2000-01-01：old decision\n  - child detail\n- keep undated\n",
+            encoding="utf-8")
+        self.run_script("handoff-archive.py", "--workspace", self.workspace, "--days", 7)
+        kept = self.handoff.read_text(encoding="utf-8")
+        self.assertNotIn("old decision", kept)
+        self.assertNotIn("child detail", kept)
+        self.assertIn("keep undated", kept)
+
+        # --max-bytes 把无日期超长主线条目搬走并降到阈值以下
+        long_body = "超长主线细节内容" * 1200
+        self.handoff.write_text(
+            "# Handoff\n## 当前主线\n"
+            f"- **大条目**：{long_body}\n  - 子行细节也要一起搬走\n",
+            encoding="utf-8")
+        self.run_script("handoff-archive.py", "--workspace", self.workspace, "--max-bytes", 5000)
+        after = (self.assistant / "HANDOFF.md").read_bytes()
+        self.assertLessEqual(len(after), 5000, len(after))
+        self.assertNotIn(long_body[:40].encode(), after)
+        archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
+        self.assertIn("子行细节也要一起搬走", archive)
+
+        # symlink 交接条拒绝写入
+        link_ws = self.workspace / "linkws"
+        (link_ws / "assistant").mkdir(parents=True)
+        target = link_ws / "real.md"
+        target.write_text("# target\n## 最近决定\n- 2000-01-01：old\n", encoding="utf-8")
+        (link_ws / "assistant" / "HANDOFF.md").symlink_to(target)
+        self.run_script("handoff-archive.py", "--workspace", link_ws, "--days", 7, status=1)
+        self.assertIn("old", target.read_text(encoding="utf-8"))
+
+        # Conflict 时回滚归档文件（恢复成原归档字节）
+        code = (
+            "import importlib.util, sys\n"
+            "from pathlib import Path\n"
+            "hooks = Path(sys.argv[1])\n"
+            "sys.path.insert(0, str(hooks))\n"
+            "spec = importlib.util.spec_from_file_location('arch_mod', hooks / 'handoff-archive.py')\n"
+            "arch = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(arch)\n"
+            "def fake_store(*a, **k):\n"
+            "    raise arch.handoff_store.Conflict('conflict')\n"
+            "arch.handoff_store.store = fake_store\n"
+            "sys.argv = ['handoff-archive.py', '--workspace', sys.argv[2], '--days', '7']\n"
+            "raise SystemExit(arch.main())\n"
+        )
+        self.handoff.write_text("# Handoff\n## 最近决定\n- 2000-01-01：fresh fact\n", encoding="utf-8")
+        archive_path = self.assistant / "HANDOFF-archive.md"
+        archive_before = archive_path.read_bytes()
+        proc = subprocess.run([sys.executable, "-I", "-c", code, str(HERE), str(self.workspace)],
+                              cwd=self.workspace, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
+        self.assertEqual(archive_path.read_bytes(), archive_before)
+        self.assertIn("fresh fact", self.handoff.read_text(encoding="utf-8"))
+
+    def test_maintenance_dry_run_and_auto_archive_headroom(self):
+        mem = self.workspace / "memory"
+        self.memory_entry(mem, "note.md")
+        (mem / "MEMORY.md").write_text("- [note](note.md) — Release schedule\n", encoding="utf-8")
+        store = self.state / "handoff-store" / "HANDOFF.md"
+        store.mkdir(parents=True)
+        for i in range(3):
+            p = store / f"{i:064x}-{i:024x}.md"
+            p.write_text(f"v{i}\n", encoding="utf-8")
+        self.handoff.write_text("# Handoff\n## 当前主线\n" + ("- **无日期长主线**：" + "细节" * 2500 + "\n") * 2,
+                               encoding="utf-8")
+        # 此交接条超过 12,000 字节：不带 --dry-run 跑 --archive 应自动强搬腾出空间
+        proc = subprocess.run(argv("save-mode-maintenance.py", "--workspace", self.workspace, "--archive"),
+                              cwd=self.workspace, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("结果：OK", proc.stdout)
+        raw = self.handoff.read_bytes()
+        self.assertLessEqual(len(raw), 12_000)
+        self.assertLessEqual(len(raw.decode().splitlines()), 120)
+
+        # --dry-run 不删除任何版本文件，也不生成 sessions.db
+        before = sorted(p.name for p in store.glob("*.md"))
+        proc = subprocess.run(argv("save-mode-maintenance.py", "--workspace", self.workspace,
+                                  "--dry-run", "--session-index"),
+                              cwd=self.workspace, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(sorted(p.name for p in store.glob("*.md")), before)
+        self.assertFalse((self.state / "sessions.db").exists())
+
+    def test_memory_index_refresh_drift_and_trim_defaults(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# 热记忆\n", encoding="utf-8")
+        (mem / "foo.md").write_text("---\nname: english-slug\ndescription: 新描述\n---\n\n正文\n",
+                                   encoding="utf-8")
+        cold = mem / "MEMORY-INDEX.md"
+        cold.write_text("- [中文标题](foo.md) — 旧描述\n", encoding="utf-8")
+
+        # 默认不打扰人工精简摘要（无 drift 建议）；显式开启 --advice-index-drift 1 后才报告
+        report = json.loads(self.run_script("memory-lint.py", "--memory-dir", mem, "--json", "--strict"))
+        self.assertFalse(any("索引描述与 frontmatter 不一致" in a for a in report["advice"]))
+        report = json.loads(self.run_script(
+            "memory-lint.py", "--memory-dir", mem, "--json", "--strict", "--advice-index-drift", "1"))
+        self.assertTrue(any("索引描述与 frontmatter 不一致" in a for a in report["advice"]))
+        # --only 只刷新指定文件；保留索引中文标题；refresh 后 drift 消失
+        self.run_script("memory-index-sync.py", "--memory-dir", mem, "--refresh", "--only", "foo.md")
+        txt = cold.read_text(encoding="utf-8")
+        self.assertIn("- [中文标题](foo.md) — 新描述", txt)
+        self.assertNotIn("english-slug", txt)
+        report = json.loads(self.run_script(
+            "memory-lint.py", "--memory-dir", mem, "--json", "--strict", "--advice-index-drift", "1"))
+        self.assertFalse(any("索引描述与 frontmatter 不一致" in a for a in report["advice"]))
+
+        # trim 默认目录跟随 --workspace 的 <workspace>/memory/，首段超长时不取短尾段
+        cold.write_text("- [长条](foo.md) — 核心主描述内容很长需要截断保留住，后半句补充；短尾段不该留\n",
+                        encoding="utf-8")
+        self.run_script("memory-index-trim.py", "--workspace", self.workspace, "--max-chars", 32)
+        line = cold.read_text(encoding="utf-8").strip()
+        self.assertIn("核心主描述", line)
+        self.assertNotIn("短尾段", line)
 
     def test_memory_index_trim_dry_run_and_first_segment(self):
         mem = self.workspace / "memory"

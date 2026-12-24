@@ -42,9 +42,18 @@ def parse_when(value, *, end=False):
 
 
 def needs_like(words):
-    return any(len(word) < 3 for word in words) or any(
-        0 < len(CJK.findall(word)) < 3 for word in words
-    )
+    # Trigram FTS splits tokens on punctuation (hyphen, dot, colon...), so a word
+    # with punctuation such as `deepseek-v4.1` must use substring LIKE to avoid
+    # false misses. Only plain alphanumeric/CJK words >= 3 chars are safe for FTS.
+    for word in words:
+        if len(word) < 3:
+            return True
+        cjk = len(CJK.findall(word))
+        if 0 < cjk < 3:
+            return True
+        if not all(ch.isalnum() for ch in word):
+            return True
+    return False
 
 
 def escape_like(word):
@@ -209,11 +218,6 @@ def main():
         except sqlite3.OperationalError:
             if use_like:
                 raise
-            use_like = True
-            rows = hit_rows(conn, words, use_like=True, limit=args.limit, session=args.session,
-                            role=args.role, after=after, before=before, prefer_text=args.prefer_text,
-                            any_terms=args.any)
-        if not rows and not use_like:
             use_like = True
             rows = hit_rows(conn, words, use_like=True, limit=args.limit, session=args.session,
                             role=args.role, after=after, before=before, prefer_text=args.prefer_text,

@@ -3,13 +3,19 @@
 import re
 
 REDACTIONS = (
-    (re.compile(r"-----BEGIN [^\n-]*PRIVATE KEY-----.*?(?:-----END [^\n-]*PRIVATE KEY-----|\Z)", re.DOTALL),
+    (re.compile(r"-----BEGIN [^\n-]*PRIVATE KEY(?: BLOCK)?-----.*?"
+                r"(?:-----END [^\n-]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.DOTALL),
      "[REDACTED]"),
     (re.compile(r"(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)((?:\b(?:api[_-]?key|[\w-]*token|secret|password|passwd|authorization|x-api-key)\b"
+    (re.compile(r"(?i)((?:\b[\w-]*?(?:api[_-]?key|token|secret|password|passwd)\b"
+                r"|\b(?:authorization|x-api-key)\b"
                 r"|密钥|口令|密码|令牌)[\"']?\s*[:=：]\s*)"
                 r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;]+)"), r"\1[REDACTED]"),
-    (re.compile(r"\b(?:sk-|gh[pousr]_|github_pat_|wbk[-_]|as_sk[-_]|AKIA)[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:sk-|sk_(?:live|test)_|rk_(?:live|test)_|gh[pousr]_|github_pat_"
+                r"|wbk[-_]|as_sk[-_]|AKIA|ASIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{8,}\b"),
+     "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}"),
+     "[REDACTED]"),
     (re.compile(r"(https?://)[^\s/@:]+:[^\s/@]+@"), r"\1[REDACTED]@"),
 )
 

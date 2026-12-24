@@ -90,7 +90,7 @@ def _is_pinned(fields):
 
 def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars, stale_days,
          hot_limit=3000, dup_threshold=0.9, advice_append_min=2, advice_body_chars=3500,
-         advice_dup_low=0.6):
+         advice_dup_low=0.6, advice_index_drift=0):
     errors, warnings, advice = [], [], []
     hot_text = _read(index) if index.is_file() else ""
     if not index.is_file():
@@ -111,15 +111,16 @@ def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars,
     duplicates = sorted({name for counts in (hot_targets, cold_targets)
                          for name, count in counts.items() if count > 1})
     missing_frontmatter, unreadable, stale, pinned = [], [], [], []
-    body_tokens = {}
+    body_tokens, fm_descs = {}, {}
     security = _security_findings(index.name, hot_text) + _security_findings(cold_path.name, cold_text)
     cutoff = time.time() - stale_days * 86400
     for name in sorted(files):
         path = memory_dir / name
         try:
             with path.open("rb") as stream:
-                body = stream.read(65536).decode("utf-8", errors="ignore")
+                body = stream.read(1024 * 1024).decode("utf-8", errors="ignore")
             fields = frontmatter(body)
+            fm_descs[name] = (fields.get("description") or "").strip()
             mtime = path.stat().st_mtime
         except OSError:
             unreadable.append(name)
@@ -213,6 +214,20 @@ def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars,
         for score, left, right in overlap_pairs[:5]:
             advice.append(f"疑似内容重叠可考虑合并：{left} ~ {right}（正文相似度 {score:.2f}）")
 
+    if advice_index_drift:
+        drift = sorted({
+            name
+            for text in (hot_text, cold_text)
+            for _, name, summary in index_entries(text)
+            if fm_descs.get(name) and summary.strip() != fm_descs[name]
+        })
+        if drift:
+            shown = "、".join(drift[:8]) + ("…" if len(drift) > 8 else "")
+            advice.append(
+                f"索引描述与 frontmatter 不一致（{len(drift)} 个文件）：{shown}，"
+                "可运行 memory-index-sync.py --refresh 同步"
+            )
+
     return dict(index=str(index), cold_index=str(cold_path), memory_dir=str(memory_dir),
                 files=len(files), index_lines=len(hot_lines), cold_index_lines=len(cold_lines),
                 hot_chars=hot_chars, hot_limit=hot_limit, cold_chars=len(cold_text),
@@ -240,6 +255,8 @@ def main():
     parser.add_argument("--advice-append-min", type=int, default=2, help="整理建议：正文含「追加」次数下限，0 关闭")
     parser.add_argument("--advice-body-chars", type=int, default=3500, help="整理建议：正文字数上限，0 关闭")
     parser.add_argument("--advice-dup-low", type=float, default=0.6, help="整理建议：正文重叠候选相似度下限（上限为 dup-threshold），0 关闭")
+    parser.add_argument("--advice-index-drift", type=int, default=0,
+                        help="整理建议：索引描述与 frontmatter 不一致提示（人工精简摘要型索引属正常差异），默认 0 关，1 开")
     parser.add_argument("--advice", action="store_true", help="打印整理建议（--verbose 也会打印）")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--strict", action="store_true")
@@ -252,7 +269,7 @@ def main():
                   max_line_chars=args.max_line_chars, stale_days=args.stale_days,
                   hot_limit=args.hot_limit, dup_threshold=args.dup_threshold,
                   advice_append_min=args.advice_append_min, advice_body_chars=args.advice_body_chars,
-                  advice_dup_low=args.advice_dup_low)
+                  advice_dup_low=args.advice_dup_low, advice_index_drift=args.advice_index_drift)
     errors, warnings, advice = result["errors"], result["warnings"], result["advice"]
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

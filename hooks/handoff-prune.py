@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """保留 handoff-store 最近 N 个版本，删除更旧的备份。
 
-只处理目标目录下的 *.md 文件；按 mtime 从新到旧排序，保留 --keep 个。
+只处理目标目录下符合 store 版本命名（REVISION）的普通非 symlink 文件；
+按 mtime 从新到旧排序，保留 --keep 个。实际遍历与删除在 handoff-store
+同一把备份锁内执行；--dry-run 只读遍历，不加写锁。
 默认目录：<workspace>/assistant/.hooks/handoff-store/HANDOFF.md
 
 用法：
@@ -12,12 +14,69 @@
 from __future__ import annotations
 
 import argparse
+import re
+import stat
 import sys
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+from save_mode_state import lock  # noqa: E402
+
+REVISION = re.compile(r"[0-9a-f]{64}-[0-9a-f]{24}")
 
 
 def default_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "assistant" / ".hooks" / "handoff-store" / "HANDOFF.md"
+
+
+def version_files(root: Path):
+    rows = []
+    for path in root.glob("*.md"):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            if not REVISION.fullmatch(path.stem):
+                continue
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            rows.append((info.st_mtime, path, info.st_size))
+        except FileNotFoundError:
+            continue
+    rows.sort(key=lambda item: item[0], reverse=True)
+    return rows
+
+
+def prune(root: Path, args) -> int:
+    files = version_files(root)
+    keep = max(0, args.keep)
+    old = files[keep:]
+    freed = sum(size for _, _, size in old)
+
+    if args.verbose or args.dry_run:
+        print(f"目录：{root}")
+        print(f"版本：{len(files)}，保留 {min(keep, len(files))}，待删 {len(old)}，约 {freed} 字节")
+
+    deleted = 0
+    freed_actual = 0
+    for _, path, size in old:
+        if args.dry_run:
+            print(f"[dry-run] 删除 {path.name} ({size} B)")
+            continue
+        try:
+            path.unlink()
+            deleted += 1
+            freed_actual += size
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            print(f"删除失败 {path.name}: {exc}", file=sys.stderr)
+
+    if not args.dry_run and deleted:
+        print(f"已删除 {deleted} 个旧版本，释放约 {freed_actual} 字节")
+    return 0
 
 
 def main() -> int:
@@ -32,32 +91,10 @@ def main() -> int:
     if not root.is_dir():
         print(f"目录不存在：{root}")
         return 0
-
-    files = sorted(
-        (p for p in root.glob("*.md") if p.is_file()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    keep = max(0, args.keep)
-    old = files[keep:]
-    freed = sum(p.stat().st_size for p in old)
-
-    if args.verbose or args.dry_run:
-        print(f"目录：{root}")
-        print(f"版本：{len(files)}，保留 {min(keep, len(files))}，待删 {len(old)}，约 {freed} 字节")
-
-    for p in old:
-        if args.dry_run:
-            print(f"[dry-run] 删除 {p.name} ({p.stat().st_size} B)")
-        else:
-            try:
-                p.unlink()
-            except OSError as exc:
-                print(f"删除失败 {p.name}: {exc}", file=sys.stderr)
-
-    if not args.dry_run and old:
-        print(f"已删除 {len(old)} 个旧版本，释放约 {freed} 字节")
-    return 0
+    if args.dry_run:
+        return prune(root, args)
+    with lock(root / ".lock", timeout=5):
+        return prune(root, args)
 
 
 if __name__ == "__main__":

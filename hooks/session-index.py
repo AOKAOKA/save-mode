@@ -10,6 +10,7 @@ dominate the trigram index.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -149,6 +150,26 @@ def extract(row, max_tool, max_text):
 
 def setup(conn):
     conn.executescript(SCHEMA)
+    # Older databases lack fingerprint columns; add them in place (first pass
+    # re-scans existing files once because legacy rows have empty head_sig).
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(files)").fetchall()}
+    for col, decl in (("inode", "INTEGER NOT NULL DEFAULT 0"),
+                      ("head_sig", "TEXT NOT NULL DEFAULT ''"),
+                      ("tail_sig", "TEXT NOT NULL DEFAULT ''")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE files ADD COLUMN {col} {decl}")
+    conn.commit()
+
+
+def _sigs(stream, offset):
+    """Fingerprint the head and the last 256 bytes before `offset`."""
+    head_n = min(512, offset)
+    stream.seek(0)
+    head = stream.read(head_n)
+    tail_n = min(256, offset)
+    stream.seek(offset - tail_n)
+    tail = stream.read(tail_n)
+    return hashlib.sha1(head).hexdigest(), hashlib.sha1(tail).hexdigest()
 
 
 def _reset_file(conn, path):
@@ -159,17 +180,22 @@ def _reset_file(conn, path):
 def index_file(conn, path, max_tool, max_text):
     path = Path(path)
     info = path.stat()
-    record = conn.execute("SELECT size, offset FROM files WHERE path=?", (str(path),)).fetchone()
-    if record and info.st_size < record[1]:
-        _reset_file(conn, path)
-        record = None
+    record = conn.execute(
+        "SELECT size, offset, inode, head_sig, tail_sig FROM files WHERE path=?", (str(path),)
+    ).fetchone()
     offset = record[1] if record else 0
-    seq = conn.execute(
-        "SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE file=?", (str(path),)
-    ).fetchone()[0]
     indexed = duplicates = 0
     started = time.time()
     with path.open("rb") as stream:
+        if record and (info.st_size < offset or not record[3]
+                       or (record[2] and record[2] != info.st_ino)
+                       or _sigs(stream, offset) != (record[3], record[4])):
+            _reset_file(conn, path)
+            record = None
+            offset = 0
+        seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE file=?", (str(path),)
+        ).fetchone()[0]
         stream.seek(offset)
         while True:
             raw = stream.readline()
@@ -198,11 +224,15 @@ def index_file(conn, path, max_tool, max_text):
                 indexed += 1
             else:
                 duplicates += 1
+        head_sig, tail_sig = _sigs(stream, offset)
+    total_rows = conn.execute("SELECT COUNT(*) FROM messages WHERE file=?", (str(path),)).fetchone()[0]
     conn.execute(
-        "INSERT INTO files(path,size,mtime,offset,rows,indexed_at) VALUES (?,?,?,?,?,?) "
+        "INSERT INTO files(path,size,mtime,offset,rows,indexed_at,inode,head_sig,tail_sig) "
+        "VALUES (?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, "
-        "offset=excluded.offset, rows=excluded.rows, indexed_at=excluded.indexed_at",
-        (str(path), info.st_size, info.st_mtime, offset, indexed, time.time()),
+        "offset=excluded.offset, rows=excluded.rows, indexed_at=excluded.indexed_at, "
+        "inode=excluded.inode, head_sig=excluded.head_sig, tail_sig=excluded.tail_sig",
+        (str(path), info.st_size, info.st_mtime, offset, total_rows, time.time(), info.st_ino, head_sig, tail_sig),
     )
     conn.commit()
     return indexed, duplicates, time.time() - started

@@ -40,5 +40,10 @@ jobs:
           printf '# test\n\nhello handoff\n' > /tmp/handoff.md
           python hooks/handoff-inject.py --file /tmp/handoff.md --max-lines 120 --max-bytes 12000 | grep -q 'hello handoff'
 
+      - name: 模板记忆检查
+        run: |
+          python -I hooks/memory-lint.py --workspace templates --memory-dir templates/memory --strict
+          python -I hooks/memory-index-sync.py --workspace templates --memory-dir templates/memory --dry-run
+
       - name: 钩子回归
         run: python -I hooks/selftest.py

@@ -68,13 +68,13 @@ save-mode/
 
 ## Hooks (optional)
 
-For Claude Code, copy the entire `hooks/` directory into your workspace and merge the [example settings](hooks/settings.example.json) into the workspace's `.claude/settings.local.json` or `.claude/settings.json`. The scripts use only the Python 3.10+ standard library; concurrent writes require POSIX file locks (Linux, macOS, Android, or WSL). The basic workflow still works without hooks.
+For Claude Code, copy the entire `hooks/` directory into your workspace and merge the [example settings](hooks/settings.example.json) into the workspace's `.claude/settings.local.json` or `.claude/settings.json`. The scripts use only the Python 3.10+ standard library (session search also needs SQLite >= 3.34 with FTS5 trigram); concurrent writes require POSIX file locks (Linux, macOS, Android, or WSL; native Windows hooks are not supported—use WSL). Examples use `python3`; substitute `python` if needed. The basic workflow still works without hooks.
 
 - **Read on demand:** startup emits one path, not the handoff body. An explicit request to resume without a confirmed read gets one nonblocking reminder.
 - **Versioned saves:** compare the expected revision, back up the previous contents, then atomically replace the handoff under one lock. On conflict, reread and merge before saving again.
 - **Hot/cold memory:** keep `MEMORY.md` to always-on rules and current work; move the rest to a non-injected `MEMORY-INDEX.md` and search it on demand.
 - **Scoped memory:** search the selected project's index by keyword. Index lint separates structural errors from advisory length and age warnings.
-- **Session search:** an optional FTS5 index over Claude JSONL to recover past commands, errors, and decisions, with `--stats` index health and `--any` keyword matching. Off by default.
+- **Session search:** an optional FTS5 trigram index (SQLite >= 3.34) over Claude JSONL to recover past commands, errors, and decisions, with `--stats` index health and `--any` keyword matching. Off by default.
 - **Session previews:** short-lived previews are opt-in; the example does not collect conversation excerpts.
 - **Routine maintenance:** one command checks handoff headroom, old store versions, memory lint, index gaps, session index (when enabled), pending previews, and backup age. Optionally archive dated entries with `--archive` or call your own backup script with `--backup`.
 
@@ -83,7 +83,7 @@ See the [setup and usage guide](docs/reliability.md) (Chinese) for save/restore 
 ## Maintenance
 
 - Run `python3 -I hooks/save-mode-maintenance.py` for headroom, backups, memory lint, index drift, session index, and previews in one pass;
-- Keep the handoff under 120 lines / 12KB; move old entries to the archive;
+- Keep the handoff under 120 lines / 12,000 bytes (~12KB); move old entries to the archive;
 - Keep each memory-index line to one sentence; keep hot memory under 3000 characters and merge or delete stale entries;
 - Without versioned saves, let only one session write the handoff at a time. When using the store, route all handoff writes through it;
 - Persona card: append patches only; ask before editing the body.

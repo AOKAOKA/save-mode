@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Append missing entries to the project memory index.
 
-The script is intentionally additive: it never deletes, reorders or rewrites
-existing index lines. It reads each memory file's YAML frontmatter and adds a
-line only when that filename is not already linked from MEMORY.md.
+By default the script is intentionally additive: it never deletes or rewrites
+existing index lines (unless --prune / --refresh is explicitly passed). It reads
+each memory file's YAML frontmatter and adds a line only when that filename is
+not already linked from the index. --refresh updates only the description text
+of existing lines from frontmatter description and keeps index titles.
 
 Run with --dry-run to inspect additions without writing.
 """
@@ -19,6 +21,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from save_mode_memory import (
     COLD_INDEX_NAME,
+    ENTRY,
     INDEX_NAME,
     INDEX_NAMES,
     LOCAL_FILE,
@@ -43,6 +46,10 @@ def main() -> int:
     parser.add_argument("--target", choices=("auto", "cold", "hot"), default="auto",
                         help="auto: cold if MEMORY-INDEX.md exists, else hot; cold/hot: force")
     parser.add_argument("--prune", action="store_true", help="remove index lines whose memory file is missing")
+    parser.add_argument("--refresh", action="store_true",
+                        help="refresh descriptions of existing index lines from frontmatter (keeps index titles)")
+    parser.add_argument("--only", action="append", default=[], metavar="FILE.md",
+                        help="with --refresh, limit to these memory filenames (repeatable); default is all listed files")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
@@ -76,6 +83,43 @@ def main() -> int:
                     kept_lines.append(line)
             if dropped:
                 index_text = "".join(kept_lines)
+        refreshed: list[str] = []
+        refresh_skipped: list[str] = []
+        if args.refresh and not creating:
+            only = set(args.only)
+            desc_cache: dict[str, str] = {}
+            kept_lines = []
+            for raw_line in index_text.splitlines(keepends=True):
+                body_line = raw_line.rstrip("\r\n")
+                eol_part = raw_line[len(body_line):]
+                m = ENTRY.fullmatch(body_line)
+                entries = list(index_entries(body_line))
+                if not m or not entries:
+                    kept_lines.append(raw_line)
+                    continue
+                _, name, old_desc = entries[0]
+                if only and name not in only:
+                    kept_lines.append(raw_line)
+                    continue
+                fpath = memory_dir / name
+                if name not in desc_cache:
+                    if fpath.is_file() and not fpath.is_symlink():
+                        with fpath.open("rb") as stream:
+                            fields = frontmatter(stream.read(65536).decode("utf-8", errors="ignore"))
+                        desc_cache[name] = (fields.get("description") or "").strip()
+                    else:
+                        desc_cache[name] = ""
+                new_desc = desc_cache[name]
+                if not new_desc and (memory_dir / name).is_file():
+                    refresh_skipped.append(name)
+                if new_desc and old_desc != new_desc:
+                    head = body_line[:m.start(3)]
+                    kept_lines.append(f"{head} — {new_desc}{eol_part or ''}")
+                    refreshed.append(name)
+                else:
+                    kept_lines.append(raw_line)
+            if refreshed:
+                index_text = "".join(kept_lines)
         known = set()
         for index_name in INDEX_NAMES:
             path = memory_dir / index_name
@@ -101,15 +145,18 @@ def main() -> int:
         if args.dry_run:
             for line in dropped:
                 print("DROP " + line)
+            for name in refreshed:
+                print("REFRESH " + name)
             for line in additions:
                 print("ADD " + line)
             print(f"dry-run: {len(additions)} missing, {len(skipped)} skipped"
-                  + (f", {len(dropped)} to prune" if dropped else ""))
+                  + (f", {len(dropped)} to prune" if dropped else "")
+                  + (f", {len(refreshed)} to refresh" if refreshed else ""))
             return 0
 
-        if not additions and not dropped and not creating:
+        if not additions and not dropped and not refreshed and not creating:
             if args.verbose:
-                print(f"memory-index-sync: no missing entries ({len(skipped)} skipped)", file=sys.stderr)
+                print(f"memory-index-sync: no changes ({len(skipped)} skipped)", file=sys.stderr)
             return 0
 
         eol = "\r\n" if "\r\n" in index_text else "\n"
@@ -117,10 +164,10 @@ def main() -> int:
         new_text = index_text + suffix + eol.join(additions) + (eol if additions else "")
         replace_bytes(index, new_text.encode("utf-8"))
         if args.verbose:
-            verb = "created" if creating else "updated" if dropped else "appended"
+            verb = "created" if creating else "updated" if (dropped or refreshed) else "appended"
             print(
-                f"memory-index-sync: {verb} {len(additions)} entries, pruned {len(dropped)}, "
-                f"skipped {len(skipped)}",
+                f"memory-index-sync: {verb} {len(additions)} entries, refreshed {len(refreshed)}, "
+                f"pruned {len(dropped)}, skipped {len(skipped)}",
                 file=sys.stderr,
             )
     return 0

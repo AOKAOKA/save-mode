@@ -22,5 +22,5 @@
 
 ## 原则
 - 只记结论、决定、下一步，不抄对话原文。
-- `HANDOFF.md` 控制在 120 行 / 12KB 以内，旧内容移到 `assistant/HANDOFF-archive.md`。
+- `HANDOFF.md` 控制在 120 行 / 12,000 字节（约 12KB） 以内，旧内容移到 `assistant/HANDOFF-archive.md`。
 - 人格卡（`assistant/persona.md`）只追加补丁，改正文要先问。

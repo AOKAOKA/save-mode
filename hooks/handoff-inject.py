@@ -30,7 +30,7 @@ def main() -> int:
     truncated = False
 
     if args.max_lines > 0:
-        lines = raw.split(b"\n")
+        lines = raw.splitlines()
         if len(lines) > args.max_lines:
             raw = b"\n".join(lines[: args.max_lines])
             truncated = True

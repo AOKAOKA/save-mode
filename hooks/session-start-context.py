@@ -62,15 +62,27 @@ def main() -> int:
     marker = data_dir / "last-seen"
     try:
         try:
-            last_seen = parse_ts(marker.read_text(encoding="utf-8", errors="replace"))
+            raw_marker = marker.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            last_seen = 0.0
+            raw_marker = ""
+        acked_map = None
+        try:
+            data = json.loads(raw_marker.strip())
+            if isinstance(data, dict) and isinstance(data.get("acked"), dict):
+                acked_map = data["acked"]
+        except ValueError:
+            pass
+        last_seen = parse_ts(raw_marker) if acked_map is None else 0.0
+        missing = object()
         current_sid = str(read_hook_payload().get("session_id") or "")
         pending = 0
         for record in read_rows(inbox):
             if current_sid and str(record.get("session_id") or "") == current_sid:
                 continue
-            if parse_ts(record.get("ts")) > last_seen:
+            if acked_map is not None:
+                if acked_map.get(str(record.get("session_id") or ""), missing) != record.get("ts"):
+                    pending += 1
+            elif parse_ts(record.get("ts")) > last_seen:
                 pending += 1
     except OSError:
         return 0

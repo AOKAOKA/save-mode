@@ -67,7 +67,7 @@ save-mode/
 
 ## 钩子（可选）
 
-使用 Claude Code 时，可把 `hooks/` 整体复制到工作区，把[配置示例](hooks/settings.example.json)合并到工作区的 `.claude/settings.local.json` 或 `.claude/settings.json`。脚本只依赖 Python 3.10+ 标准库；并发写入使用 POSIX 文件锁。无需启用钩子也能使用基础版。
+使用 Claude Code 时，可把 `hooks/` 整体复制到工作区，把[配置示例](hooks/settings.example.json)合并到工作区的 `.claude/settings.local.json` 或 `.claude/settings.json`。脚本只依赖 Python 3.10+ 标准库（会话检索另需 SQLite ≥ 3.34 的内置 FTS5 trigram）；并发写入需要 POSIX 文件锁（Linux、macOS、Android 或 WSL），**Windows 原生不支持钩子，请使用 WSL**。命令示例按 `python3` 书写，若系统只有 `python` 请自行替换。无需启用钩子也能使用基础版。
 
 - **按需读档**：开场只给一行路径。明确续接且未确认读档成功时提醒一次，不拦截回复。
 - **版本化保存**：锁内检查当前版本、备份旧档并原子写入；有冲突先合并，再保存。
@@ -82,7 +82,7 @@ save-mode/
 ## 维护规则
 
 - 日常维护跑 `python3 -I hooks/save-mode-maintenance.py`，把余量、备份、记忆、索引、会话索引和预览一次查完；
-- 交接条控制在 120 行 / 12KB 以内，旧内容移到归档；
+- 交接条控制在 120 行 / 12,000 字节（约 12KB） 以内，旧内容移到归档；
 - 记忆索引一行一句话；热记忆控制在 3000 字内，过时的合并或删除；
 - 未启用版本化存档时，只让一个会话写交接条；启用后，所有写入者走存档入口；
 - 人格卡只追加补丁，改正文先确认。
