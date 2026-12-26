@@ -46,7 +46,7 @@ python3 -I hooks/memory-find.py --shared 部署
 python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --strict
 ```
 
-检索标题、文件名和摘要，关键词须全部匹配，默认最多返回五个绝对路径。它不读取正文，也不自动扩查其他项目。`--shared` 和巡检默认优先使用工作区的 `memory/`，否则尝试 Claude 的项目记忆目录；可用 `--memory-dir` 显式指定。已有记忆不自动迁移。索引同步和巡检都按需手动跑，开场不会读、写或扫描索引。`--strict` 只因断链、漏索引、重复、必要元数据缺失等结构问题返回 1；超长、条目多和陈旧只是整理建议。
+检索标题、文件名和摘要，关键词须全部匹配，默认最多返回五个绝对路径。它默认不读取正文，也不自动扩查其他项目；显式加 `--body` 时，若索引命中不足 `--limit`，会继续扫描同目录下不超过 256 KB 的常规 `.md` 正文（跳过索引文件与符号链接），正文命中输出 `路径:行号: 片段`。`--shared` 和巡检默认优先使用工作区的 `memory/`，否则尝试 Claude 的项目记忆目录；可用 `--memory-dir` 显式指定。已有记忆不自动迁移。索引同步和巡检都按需手动跑，开场不会读、写或扫描索引。`--strict` 只因断链、漏索引、重复、必要元数据缺失等结构问题返回 1；超长、条目多和陈旧只是整理建议。
 
 ## 记忆热/冷分层（可选）
 
@@ -81,7 +81,7 @@ python3 -I hooks/session-search.py --any 关键词一 关键词二
 - 检索方式：纯字母数字/中文且长度 ≥3 的词走 FTS trigram（0 命中不做多余 LIKE 全表回扫）；含连字符/点等标点（如 `deepseek-v4.1`）、短词或 1–2 字中文自动走 `LIKE` 子串匹配（trigram 会按标点切分词元，LIKE 才能保证型号名召回）。
 - 库在 `assistant/.hooks/sessions.db`，权限 0600；不要放进共享目录、备份或仓库。
 - 首次需手动建库；之后 `save-mode-maintenance.py` 在库存在时自动增量，`--session-index` 可强制创建，`--skip-session-index` 可跳过。
-- `--prune-missing` 清理已删除 jsonl 的残留行；`--prune-older-than DAYS` 删除超过 N 天的消息并 VACUUM（用于控制库体积）；`--sessions` 列出会话；`--stats` 查看索引数量、体积和最后索引时间；`--prefer-text` 让结论优先于工具输出；`--any` 改为匹配任一关键词。
+- `--prune-missing` 清理已删除 jsonl 的残留行；`--prune-older-than DAYS` 删除超过 N 天的消息；两者清理后都会重建 FTS5（`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`）再 `VACUUM`，否则旧 FTS 段不会回收空间。清理前默认用 `VACUUM INTO` 在库旁留一份 `sessions.db.pre-prune.bak` 快照（0600，可用 `--no-pre-prune-snapshot` 关闭）；加 `--archive-missing`（别名 `--archive-pruned`）会先把待删行导出为私有 `assistant/.hooks/session-archive/` 下的 `*.jsonl.gz`（目录 0700、文件 0600）再删，可用 `--archive-dir` 指定目录。`--sessions` 列出会话；`--stats` 查看索引数量、体积和最后索引时间；`--prefer-text` 让结论优先于工具输出；`--any` 改为匹配任一关键词；`--include-archives`（或 `--archive-dir DIR`）额外按需扫描导出的 gzip 归档（只读、有大小与行数上限）。
 
 ## 会话预览（单独启用）
 
@@ -117,14 +117,14 @@ python3 -I hooks/save-mode-maintenance.py --archive --days 7
 python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools/save-mode-backup.py
 ```
 
-- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 字节或 120 行报错，余量低于 500 字节提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时；超过 300 MB 会提醒可用 `--rebuild --max-tool-chars 2048 --max-text-chars 4096` 重建，或用 `--prune-older-than DAYS` 清理过旧消息）、待阅预览和备份年龄（仅认 `*.tar.gz` / `*.tgz`）。归档、prune、索引同步子命令非零退出码会列入「提醒」。默认 workspace 遵循 `CLAUDE_PROJECT_DIR`（可 `--workspace` 指定）。
+- `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 字节或 120 行报错，余量低于 1,500 字节提醒，单条「当前主线」超过 1,000 字节点名提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时；超过 300 MB 会提醒可用 `--rebuild --max-tool-chars 2048 --max-text-chars 4096` 重建，或用 `--prune-older-than DAYS` 清理过旧消息）、待阅预览和备份年龄（仅认 `*.tar.gz` / `*.tgz`）。归档、prune、索引同步子命令非零退出码会列入「提醒」。默认 workspace 遵循 `CLAUDE_PROJECT_DIR`（可 `--workspace` 指定）。
 - 维护 `--dry-run`：只预览不写入——prune 不删文件（`[dry-run] 删除 …`），不执行会话索引写库与 `--backup` 外部脚本（打印 `[dry-run] …` 提示），索引同步照旧只 dry-run；单独 `--dry-run` 不动交接条，加 `--archive --dry-run` 才额外打印将归档的条目。
 - `handoff-archive.py` 默认只移动「最近决定」「最近踩过的坑」中带 `YYYY-MM-DD` 且早于 `--days` 的条目（连同缩进子行整块移动）；加 `--include-mainline`（维护 `--archive` 默认带上）时，也会归档「当前主线」中标题带**完整 `YYYY-MM-DD`** 且早于 `--mainline-days`（默认 14）的条目及缩进子行；无年份的裸 `MM-DD` 默认不动（防跨年/截止日猜错年份），确有需要时显式加 `--allow-short-date`。
-- 超限兜底 `--max-bytes`（默认 0 关闭）：按常规规则搬完仍超 `--max-bytes` 或 120 行时，按文件从上到下继续把「最近决定／最近踩过的坑／当前主线」中尚未选中的 `- ` 条目块（无论日期新旧）整块搬走，直到降到阈值内。维护 `--archive` 在交接条 > 11,800 字节或 > 116 行时自动带 `--max-bytes 11500` 救援（可用 `--archive-max-bytes` 指定；`--mainline-days` 透传）。
+- 超限兜底 `--max-bytes`（默认 0 关闭）：按常规规则搬完仍超 `--max-bytes` 或 120 行时，继续把「最近决定／最近踩过的坑／当前主线」中尚未选中的 `- ` 条目块（无论有无日期）整块搬走，直到降到阈值内。搬运顺序：带「已终止／已完成／收官」等完成标记的条目 → 超过 7 天的旧日期条目 → 非主线无日期条目 → 主线条目（同档按体积从大到小），避免按文件顺序先搬活跃主线。维护 `--archive` 在交接条 > 10,000 字节或 > 100 行时自动带 `--max-bytes 9000` 救援（可用 `--archive-max-bytes` 指定；`--mainline-days` 透传）。
 - 归档安全性：先原子写入 `HANDOFF-archive.md`（0600），再通过 `handoff-store` 版本校验更新交接条；若版本冲突（退出码 3）或保存失败，自动回滚归档文件到写入前状态。HANDOFF 或归档路径为符号链接时拒绝执行（退出码 1）。
 - `handoff-prune.py` 按修改时间保留最近 N 个 **store 版本命名格式**（`<64位hex>-<24位hex>.md`）的备份文件，目录里的其它 `.md`、符号链接、子目录一律不动；写入删除在同一备份锁内完成，`--dry-run` 只打印将删除的文件。
 - `memory-index-trim.py` 默认读取记忆目录（`<workspace>/memory/` 优先，可用 `--workspace` / `--memory-dir` 指定）下的 `MEMORY-INDEX.md`（无则 `MEMORY.md`），把超长描述在首段内按 `；` 第一段、`，` 其次或硬截断压短（不会丢掉超长首段去取短尾段）；写入持 `.memory-index.lock` 原子替换。默认 `--max-chars 140`，先跑 `--dry-run` 检查。
-- `--backup` 调用 `--backup-tool` 指定的 Python 脚本，并传入 `--workspace` 与 `--out`；找不到工具时只提醒。备份目录取值顺序：`--backup-dir` > `$SAVE_MODE_BACKUP_DIR` > `assistant/.hooks/backup-dir`（备份工具可写入实际输出目录）> `<workspace>/backups`。上传由你自己的脚本负责，仓库不绑定具体云服务；备份目录内需生成 `*.tar.gz` 或 `*.tgz` 文件才会被「备份年龄」检查识别。
+- `--backup` 调用 `--backup-tool` 指定的 Python 脚本，并传入 `--workspace` 与 `--out`；找不到工具时只提醒。加 `--r2-upload`（别名 `--upload-r2`）时才额外向备份工具透传同名参数，`--no-r2-upload` 显式关闭；**默认不上传**，上传由你自己的脚本负责，仓库不绑定具体云服务。备份目录取值顺序：`--backup-dir` > `$SAVE_MODE_BACKUP_DIR` > `assistant/.hooks/backup-dir`（备份工具可写入实际输出目录）> `<workspace>/backups`。备份目录内需生成 `*.tar.gz` 或 `*.tgz` 文件才会被「备份年龄」检查识别。
 
 ## 本地验证
 

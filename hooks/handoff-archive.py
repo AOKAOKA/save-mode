@@ -152,6 +152,41 @@ def _candidates(lines: list[str]) -> list[tuple[int, int]]:
     return candidates
 
 
+FINISHED_RE = re.compile(r"已终止|已完成|收官|已结束|已归档")
+
+
+def _section_at(lines: list[str], start: int) -> str:
+    index = start
+    while index >= 0:
+        if lines[index].startswith("## "):
+            return lines[index][3:].strip()
+        index -= 1
+    return ""
+
+
+def _move_priority(lines: list[str], start: int, end: int, today: dt.date):
+    """Order for --max-bytes: finished/old dated entries first, active mainline last."""
+    section = _section_at(lines, start)
+    title = lines[start]
+    block = "\n".join(lines[start:end])
+    size = len(block.encode("utf-8"))
+    if section in SECTIONS:
+        date = parse_date(title)
+    else:
+        date = parse_mainline_date(title, today, allow_short=True)
+    age = (today - date).days if date else None
+    if FINISHED_RE.search(title):
+        tier = 0
+    elif age is not None and age >= 7:
+        tier = 1
+    elif section != MAINLINE_SECTION:
+        tier = 2
+    else:
+        tier = 3
+    ordinal = date.toordinal() if date else 10**9
+    return (tier, ordinal if tier == 1 else 0, -size, start)
+
+
 def _rollback_archive(archive: Path, old_archive: str, existed: bool) -> None:
     try:
         if existed:
@@ -242,7 +277,8 @@ def main() -> int:
             cleaned = kept_lines()
             size_bytes, size_lines = _estimate(cleaned)
             if size_bytes > target_bytes or size_lines > handoff_store.MAX_LINES:
-                for start, end in candidates:
+                ordered = sorted(candidates, key=lambda item: _move_priority(lines, item[0], item[1], today))
+                for start, end in ordered:
                     if start in selected:
                         continue
                     cleaned = kept_lines()

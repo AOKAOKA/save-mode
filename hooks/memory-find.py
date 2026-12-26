@@ -14,6 +14,8 @@ from save_mode_state import workspace_root
 
 PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 MAX_INDEX_BYTES = 128 * 1024
+MAX_BODY_BYTES = 256 * 1024
+SNIPPET_CHARS = 160
 
 
 def normalize(text):
@@ -43,6 +45,39 @@ def search(directory, words, limit):
     return sorted(hits, key=lambda path: (-hits[path], path.name))[:limit]
 
 
+def search_bodies(directory, words, limit, skip=()):
+    """Opt-in body scan: bounded regular .md files, one hit per file with line number."""
+    hits = []
+    skipped = {path.resolve() for path in skip}
+    for path in sorted(directory.glob("*.md")):
+        if len(hits) >= limit:
+            break
+        if path.name in INDEX_NAMES or path.is_symlink() or not path.is_file():
+            continue
+        if path.resolve() in skipped:
+            continue
+        try:
+            if path.stat().st_size > MAX_BODY_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not all(word in normalize(text) for word in words):
+            continue
+        lineno, snippet = 0, ""
+        for number, line in enumerate(text.splitlines(), 1):
+            if any(word in normalize(line) for word in words):
+                lineno = number
+                snippet = " ".join(line.split())
+                if len(snippet) > SNIPPET_CHARS:
+                    snippet = snippet[:SNIPPET_CHARS] + "…"
+                break
+        if not lineno:
+            lineno, snippet = 1, " ".join(text.split())[:SNIPPET_CHARS]
+        hits.append((path, lineno, snippet))
+    return hits
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     scope = parser.add_mutually_exclusive_group(required=True)
@@ -51,6 +86,8 @@ def main():
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--memory-dir", type=Path, help="override the shared memory directory")
     parser.add_argument("--limit", type=int, choices=range(1, 11), default=5)
+    parser.add_argument("--body", action="store_true",
+                        help="also scan memory bodies when index hits are fewer than --limit")
     parser.add_argument("keywords", nargs="+")
     args = parser.parse_args()
     words = normalize(" ".join(args.keywords)).split()
@@ -65,8 +102,12 @@ def main():
             raise ValueError("project memory must not cross symbolic links")
     else:
         directory = (args.memory_dir or default_memory_dir(workspace)).resolve()
-    for path in search(directory, words, args.limit):
+    hits = search(directory, words, args.limit)
+    for path in hits:
         print(path)
+    if args.body and len(hits) < args.limit:
+        for path, lineno, snippet in search_bodies(directory, words, args.limit - len(hits), hits):
+            print(f"{path}:{lineno}: {snippet}")
     return 0
 
 

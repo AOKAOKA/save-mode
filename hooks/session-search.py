@@ -9,6 +9,7 @@ caller can see the decision in context.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import re
 import sqlite3
@@ -27,6 +28,72 @@ BEIJING = timezone(timedelta(hours=8))
 
 def default_db(workspace):
     return workspace / "assistant" / ".hooks" / "sessions.db"
+
+
+def default_archive_dir(workspace):
+    return workspace / "assistant" / ".hooks" / "session-archive"
+
+
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_ROWS = 200_000
+
+
+def search_archives(archive_dir, words, *, any_terms, limit, session, role, after, before):
+    """Scan exported gzip JSONL archives on demand (bounded, read-only)."""
+    if limit <= 0 or not archive_dir.is_dir():
+        return []
+    folded = [word.casefold() for word in words]
+    hits = []
+    for path in sorted(archive_dir.glob("*.jsonl.gz")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > MAX_ARCHIVE_BYTES:
+                continue
+            rows_seen = 0
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as stream:
+                for line_no, line in enumerate(stream, 1):
+                    rows_seen += 1
+                    if rows_seen > MAX_ARCHIVE_ROWS:
+                        break
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    if session and row.get("session_id") != session:
+                        continue
+                    if role and row.get("role") != role:
+                        continue
+                    ts = row.get("ts")
+                    ts = float(ts) if isinstance(ts, (int, float)) else 0.0
+                    if after is not None and ts < after:
+                        continue
+                    if before is not None and ts > before:
+                        continue
+                    content = str(row.get("content") or "")
+                    haystack = content.casefold()
+                    matched = (any(word in haystack for word in folded) if any_terms
+                               else all(word in haystack for word in folded))
+                    if not matched:
+                        continue
+                    hits.append({
+                        "session_id": str(row.get("session_id") or ""),
+                        "file": str(path),
+                        "seq": int(row.get("seq") or line_no),
+                        "role": str(row.get("role") or "?"),
+                        "tool_name": row.get("tool_name"),
+                        "time": (datetime.fromtimestamp(ts, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+                                 if ts else "—"),
+                        "snippet": make_snippet(content, words),
+                        "context": [],
+                    })
+                    if len(hits) >= limit:
+                        return hits
+        except (OSError, EOFError):
+            continue
+    return hits
 
 
 def parse_when(value, *, end=False):
@@ -132,6 +199,9 @@ def main():
     parser.add_argument("--any", action="store_true", help="match any keyword instead of all")
     parser.add_argument("--sessions", action="store_true", help="list indexed sessions instead of searching")
     parser.add_argument("--stats", action="store_true", help="show index health instead of searching")
+    parser.add_argument("--include-archives", action="store_true",
+                        help="also scan pruned-row gzip archives (default: assistant/.hooks/session-archive)")
+    parser.add_argument("--archive-dir", type=Path, help="archive directory (implies --include-archives)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("terms", nargs="*")
     args = parser.parse_args()
@@ -141,6 +211,8 @@ def main():
         parser.error("--context must be between 0 and 5")
     if args.sessions and args.stats:
         parser.error("--sessions 和 --stats 只能选一个")
+    if (args.sessions or args.stats) and (args.include_archives or args.archive_dir):
+        parser.error("--include-archives 只用于关键词搜索")
     if args.stats and (args.terms or args.session or args.role or args.after or args.before or args.prefer_text or args.any):
         parser.error("--stats 不接受关键词或搜索过滤")
     if args.sessions and args.terms:
@@ -237,6 +309,12 @@ def main():
             })
     finally:
         conn.close()
+    if args.include_archives or args.archive_dir:
+        archive_dir = (args.archive_dir or default_archive_dir(workspace)).resolve()
+        remaining = max(0, args.limit - len(hits))
+        hits.extend(search_archives(archive_dir, words, any_terms=args.any, limit=remaining,
+                                    session=args.session, role=args.role,
+                                    after=after, before=before))
 
     if args.json:
         print(json.dumps(hits, ensure_ascii=False, indent=2))

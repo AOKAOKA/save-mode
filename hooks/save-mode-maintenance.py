@@ -31,7 +31,11 @@ from save_mode_state import workspace_root  # noqa: E402
 
 MAX_BYTES = 12_000
 MAX_LINES = 120
-WARN_HEADROOM = 500
+WARN_HEADROOM = 1_500
+ENTRY_WARN_BYTES = 1_000
+RESCUE_BYTES = 10_000
+RESCUE_LINES = 100
+RESCUE_TARGET = 9_000
 SESSION_DB_WARN_MB = 300
 
 
@@ -50,10 +54,39 @@ def latest_backup(backup_dir: Path) -> Path | None:
     return files[-1] if files else None
 
 
+def mainline_entries(text: str) -> list[tuple[str, int]]:
+    """Return (title, bytes) for each top-level 当前主线 entry block."""
+    entries: list[tuple[str, int]] = []
+    in_mainline = False
+    block: list[str] = []
+
+    def flush() -> None:
+        if block:
+            title = block[0].lstrip("- ").strip()[:60]
+            entries.append((title, len("\n".join(block).encode("utf-8"))))
+            block.clear()
+
+    for line in text.splitlines():
+        if line.startswith("## "):
+            flush()
+            in_mainline = line[3:].strip() == "当前主线"
+            continue
+        if not in_mainline:
+            continue
+        if line.startswith("- "):
+            flush()
+            block.append(line)
+        elif block and (line.startswith((" ", "\t")) or not line.strip()):
+            block.append(line)
+    flush()
+    return entries
+
+
 def inspect_handoff(path: Path) -> tuple[int, int, list[str], list[str]]:
     data = path.read_bytes()
+    text = data.decode("utf-8", "replace")
     size = len(data)
-    line_count = len(data.decode("utf-8", "replace").splitlines())
+    line_count = len(text.splitlines())
     errors, warnings = [], []
     if size > MAX_BYTES:
         errors.append("交接条超过 12,000 字节，下一次保存会失败")
@@ -61,6 +94,12 @@ def inspect_handoff(path: Path) -> tuple[int, int, list[str], list[str]]:
         warnings.append(f"交接条余量不足 {WARN_HEADROOM} B")
     if line_count > MAX_LINES:
         errors.append(f"交接条超过 {MAX_LINES} 行（当前 {line_count} 行），下一次保存会失败")
+    for title, entry_bytes in mainline_entries(text):
+        if entry_bytes > ENTRY_WARN_BYTES:
+            warnings.append(
+                f"主线条目过大（{entry_bytes} B > {ENTRY_WARN_BYTES} B）：{title}"
+                "（建议压成 1–2 行 / ≤500 B + 指针）"
+            )
     return size, line_count, errors, warnings
 
 
@@ -91,7 +130,11 @@ def main() -> int:
     parser.add_argument("--session-index", action="store_true", help="即使索引库尚不存在也创建会话索引")
     parser.add_argument("--skip-session-index", action="store_true", help="跳过会话索引增量更新")
     parser.add_argument("--archive", action="store_true", help="运行交接条自动归档")
-    parser.add_argument("--backup", action="store_true", help="调用备份工具生成新备份")
+    parser.add_argument("--backup", action="store_true", help="调用备份工具生成新备份（默认仅本地）")
+    parser.add_argument("--r2-upload", "--upload-r2", dest="r2_upload", action="store_true",
+                        help="生成备份时透传 --r2-upload 上传到 R2（默认不上传）")
+    parser.add_argument("--no-r2-upload", dest="r2_upload", action="store_false", default=False,
+                        help="生成备份时不上传 R2（默认行为，显式关闭）")
     parser.add_argument("--mainline-days", type=int, default=14, help="交接条主线归档截止天数（透传 handoff-archive.py）")
     parser.add_argument("--archive-max-bytes", type=int, default=0, help="交接条归档后目标字节上限（0 关闭；透传 handoff-archive.py）")
     parser.add_argument("--dry-run", action="store_true", help="只预览，不删除版本、不更新索引、不执行备份")
@@ -122,9 +165,9 @@ def main() -> int:
                        "--workspace", str(ws), "--days", str(args.days),
                        "--include-mainline", "--mainline-days", str(args.mainline_days)]
         effective_max_bytes = args.archive_max_bytes
-        if handoff.is_file() and (handoff_bytes > 11_800 or handoff_lines > 116):
-            if effective_max_bytes <= 0 or effective_max_bytes > 11_500:
-                effective_max_bytes = 11_500
+        if handoff.is_file() and (handoff_bytes > RESCUE_BYTES or handoff_lines > RESCUE_LINES):
+            if effective_max_bytes <= 0 or effective_max_bytes > RESCUE_TARGET:
+                effective_max_bytes = RESCUE_TARGET
         if effective_max_bytes > 0:
             archive_cmd.extend(["--max-bytes", str(effective_max_bytes)])
         if args.dry_run:
@@ -168,6 +211,7 @@ def main() -> int:
 
     # 6. 会话索引（增量；库存在或显式开启时）
     index_db = ws / "assistant" / ".hooks" / "sessions.db"
+    index_size_before = index_db.stat().st_size if index_db.is_file() else 0
     if args.skip_session_index:
         print("会话索引：已跳过")
     elif args.session_index or index_db.is_file():
@@ -182,13 +226,23 @@ def main() -> int:
     else:
         print("会话索引：未启用（先运行 hooks/session-index.py）")
     if index_db.is_file():
-        size_mb = index_db.stat().st_size / 1024 / 1024
+        index_size_after = index_db.stat().st_size
+        if index_size_before and index_size_after != index_size_before:
+            print(f"会话索引体积：{index_size_before / 1024 / 1024:.1f} → "
+                  f"{index_size_after / 1024 / 1024:.1f} MB")
+        size_mb = index_size_after / 1024 / 1024
         if size_mb > SESSION_DB_WARN_MB:
             warnings.append(
                 f"会话索引 {size_mb:.1f} MB 超过 {SESSION_DB_WARN_MB} MB，"
                 "可用 session-index.py --rebuild --max-tool-chars 2048 --max-text-chars 4096 重建，"
                 "或用 --prune-older-than DAYS 清理过旧消息"
             )
+    archive_dir = ws / "assistant" / ".hooks" / "session-archive"
+    if archive_dir.is_dir():
+        archives = sorted(p for p in archive_dir.glob("*.jsonl.gz") if p.is_file())
+        if archives:
+            archive_mb = sum(p.stat().st_size for p in archives) / 1024 / 1024
+            print(f"会话归档：{len(archives)} 个文件，{archive_mb:.1f} MB")
 
     # 7. 预览
     rc, out, err = run([sys.executable, "-I", str(HERE / "session-start-context.py"),
@@ -204,8 +258,11 @@ def main() -> int:
             if not tool.is_file():
                 warnings.append(f"未找到备份工具：{tool}（用 --backup-tool 指定）")
             else:
-                rc, out, err = run([sys.executable, "-I", str(tool),
-                                    "--workspace", str(ws), "--out", str(backup_dir)], timeout=300)
+                backup_cmd = [sys.executable, "-I", str(tool),
+                              "--workspace", str(ws), "--out", str(backup_dir)]
+                if args.r2_upload:
+                    backup_cmd.append("--r2-upload")
+                rc, out, err = run(backup_cmd, timeout=300)
                 print(f"生成备份：{out or err}")
                 if rc != 0:
                     errors.append("备份生成失败")

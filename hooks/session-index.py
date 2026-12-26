@@ -10,6 +10,7 @@ dominate the trigram index.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ import re
 import sqlite3
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -81,6 +82,10 @@ def default_transcript_dir(workspace):
 
 def default_db(workspace):
     return workspace / "assistant" / ".hooks" / "sessions.db"
+
+
+def default_archive_dir(workspace):
+    return workspace / "assistant" / ".hooks" / "session-archive"
 
 
 def parse_ts(value):
@@ -247,6 +252,78 @@ def _chmod_db(db):
                 pass
 
 
+def reclaim_space(conn):
+    """Rebuild the external-content FTS5 table and compact the database file.
+
+    Deleting rows only writes FTS delete markers into old segments; VACUUM alone
+    leaves those segments in place. A full FTS5 rebuild drops them first.
+    """
+    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+    conn.commit()
+    conn.execute("VACUUM")
+    conn.commit()
+
+
+def snapshot_before_prune(conn, db):
+    """Keep a compact copy of the database right before a destructive prune."""
+    target = db.with_name(db.name + ".pre-prune.bak")
+    if target.exists():
+        target.unlink()
+    conn.execute("VACUUM INTO ?", (str(target),))
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    return target
+
+
+def _archive_path(archive_dir, stamp, label):
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", label).strip("-")[:60] or "archive"
+    target = archive_dir / f"{stamp}-{slug}.jsonl.gz"
+    index = 1
+    while target.exists():
+        target = archive_dir / f"{stamp}-{slug}-{index}.jsonl.gz"
+        index += 1
+    return target
+
+
+def write_archive(archive_dir, stamp, label, rows):
+    """Write redacted rows to a private gzip JSONL archive; returns (path, count)."""
+    private_dir(archive_dir)
+    target = _archive_path(archive_dir, stamp, label)
+    tmp = target.with_name(target.name + ".tmp")
+    count = 0
+    try:
+        with gzip.open(tmp, "wt", encoding="utf-8") as stream:
+            for row in rows:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                count += 1
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return target, count
+
+
+def archive_row(row, file):
+    session_id, seq, role, ts, content, tool_name, uuid = row
+    return {
+        "file": file,
+        "session_id": session_id,
+        "seq": seq,
+        "role": role,
+        "ts": ts,
+        "time": datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else None,
+        "tool_name": tool_name,
+        "uuid": uuid,
+        "content": content,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path)
@@ -259,11 +336,20 @@ def main():
                         help="delete rows for transcripts that no longer exist")
     parser.add_argument("--prune-older-than", type=int, default=0, metavar="DAYS",
                         help="delete indexed messages older than DAYS days and VACUUM (0 = disabled)")
+    parser.add_argument("--archive-dir", type=Path,
+                        help="pruned-row archive directory (default: assistant/.hooks/session-archive)")
+    parser.add_argument("--archive-missing", "--archive-pruned", dest="archive_missing", action="store_true",
+                        help="export rows to gzip JSONL archives before --prune-missing/--prune-older-than deletes them")
+    parser.add_argument("--no-pre-prune-snapshot", dest="pre_prune_snapshot", action="store_false",
+                        default=True, help="skip the automatic VACUUM INTO snapshot before pruning")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
+    if args.archive_missing and not (args.prune_missing or args.prune_older_than > 0):
+        parser.error("--archive-missing 需要配合 --prune-missing 或 --prune-older-than")
 
     workspace = workspace_root(args.workspace)
     db = (args.db or default_db(workspace)).resolve()
+    archive_dir = (args.archive_dir or default_archive_dir(workspace)).resolve()
     transcripts = (args.transcript_dir or default_transcript_dir(workspace)).resolve()
     if not transcripts.is_dir():
         print(f"会话索引：无会话目录 {transcripts}")
@@ -274,6 +360,7 @@ def main():
         return 0
 
     private_dir(db.parent)
+    size_before = db.stat().st_size if db.is_file() else 0
     try:
         with lock(db.parent / ".session-index.lock", timeout=120):
             if args.rebuild:
@@ -296,21 +383,58 @@ def main():
                 known = {row[0] for row in conn.execute("SELECT path FROM files").fetchall()}
                 missing = sorted(known - current)
                 pruned = 0
+                pruned_old = 0
+                archived_rows = archived_files = 0
+                snapshot = None
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                cutoff = time.time() - args.prune_older_than * 86400 if args.prune_older_than > 0 else 0
+                will_prune_missing = bool(missing and args.prune_missing and any(
+                    conn.execute("SELECT 1 FROM messages WHERE file=? LIMIT 1", (path,)).fetchone()
+                    for path in missing))
+                will_prune_old = bool(args.prune_older_than > 0 and conn.execute(
+                    "SELECT 1 FROM messages WHERE ts > 0 AND ts < ? LIMIT 1", (cutoff,)).fetchone())
+                if args.pre_prune_snapshot and (will_prune_missing or will_prune_old):
+                    snapshot = snapshot_before_prune(conn, db)
                 if missing and args.prune_missing:
                     for path in missing:
+                        if args.archive_missing:
+                            rows = conn.execute(
+                                "SELECT session_id, seq, role, ts, content, tool_name, uuid "
+                                "FROM messages WHERE file=? ORDER BY seq", (path,)).fetchall()
+                            if rows:
+                                target, count = write_archive(
+                                    archive_dir, stamp, Path(path).stem,
+                                    (archive_row(row, path) for row in rows))
+                                archived_files += 1
+                                archived_rows += count
+                                if args.verbose:
+                                    print(f"  归档 {Path(path).name}: {count} 条 → {target}")
                         conn.execute("DELETE FROM messages WHERE file=?", (path,))
                         conn.execute("DELETE FROM files WHERE path=?", (path,))
                         pruned += 1
                     conn.commit()
-                pruned_old = 0
                 if args.prune_older_than > 0:
-                    cutoff = time.time() - args.prune_older_than * 86400
+                    if args.archive_missing and will_prune_old:
+                        old_rows = conn.execute(
+                            "SELECT session_id, seq, role, ts, content, tool_name, uuid, file "
+                            "FROM messages WHERE ts > 0 AND ts < ? ORDER BY ts", (cutoff,)).fetchall()
+                        target, count = write_archive(
+                            archive_dir, stamp, f"older-than-{args.prune_older_than}d",
+                            (archive_row(row[:7], row[7]) for row in old_rows))
+                        archived_files += 1
+                        archived_rows += count
+                        if args.verbose:
+                            print(f"  归档过旧消息: {count} 条 → {target}")
                     cursor = conn.execute(
                         "DELETE FROM messages WHERE ts > 0 AND ts < ?", (cutoff,))
                     pruned_old = max(0, cursor.rowcount)
                     conn.commit()
-                    if pruned_old:
-                        conn.execute("VACUUM")
+                reclaimed = ""
+                if pruned or pruned_old:
+                    reclaim_space(conn)
+                    size_after = db.stat().st_size
+                    reclaimed = (f"，已重建 FTS 并 VACUUM"
+                                 f"（{size_before / 1024 / 1024:.1f} → {size_after / 1024 / 1024:.1f} MB）")
                 conn.execute("PRAGMA optimize")
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 rows = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
@@ -322,6 +446,9 @@ def main():
                       + (f"，重复 {total_dups}" if total_dups else "")
                       + (f"，清理 {pruned} 个缺失文件" if pruned else "")
                       + (f"，清理 {pruned_old} 条过旧消息" if pruned_old else "")
+                      + reclaimed
+                      + (f"，已归档 {archived_rows} 条到 {archive_dir}" if archived_rows else "")
+                      + (f"，清理前快照 {snapshot.name}" if snapshot else "")
                       + (f"，缺失 {len(missing)} 个旧文件（--prune-missing 清理）" if missing and not pruned else ""))
             finally:
                 conn.close()

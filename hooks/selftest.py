@@ -273,6 +273,32 @@ class SaveModeTests(unittest.TestCase):
         (shared / "MEMORY.md").write_text("- [Shared](known.md) — workspace memory\n", encoding="utf-8")
         self.assertEqual(self.run_script("memory-find.py", "--shared", "workspace").strip(), str(shared / "known.md"))
 
+    def test_memory_find_body_is_opt_in_and_bounded(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("- [Known](known.md) — indexed phrase\n", encoding="utf-8")
+        self.memory_entry(mem, "known.md", "known body")
+        (mem / "deep.md").write_text(
+            "---\nname: deep\ndescription: plain\n---\n\nline one\nline two\n"
+            "the hidden BODY_ONLY_TOKEN lives here\n", encoding="utf-8")
+        (mem / "linked.md").symlink_to(mem / "deep.md")
+        (mem / "huge.md").write_text(
+            "---\nname: huge\ndescription: huge\n---\n\n" + "x" * (300 * 1024) + " BODY_ONLY_TOKEN\n",
+            encoding="utf-8")
+        # 默认只查索引，不读正文
+        self.assertNotIn("BODY_ONLY_TOKEN", self.run_script("memory-find.py", "--shared", "BODY_ONLY_TOKEN"))
+        out = self.run_script("memory-find.py", "--shared", "--body", "BODY_ONLY_TOKEN").strip()
+        self.assertEqual(len(out.splitlines()), 1, out)
+        self.assertRegex(out, r"deep\.md:8: .*BODY_ONLY_TOKEN")
+        self.assertNotIn("linked.md", out)
+        self.assertNotIn("huge.md", out)
+        # 索引命中优先，正文命中占用剩余名额
+        out = self.run_script("memory-find.py", "--shared", "--body", "--limit", "2", "indexed", "phrase").strip()
+        self.assertEqual(out.splitlines(), [str(mem / "known.md")])
+        out = self.run_script("memory-find.py", "--shared", "--body", "--limit", "2",
+                              "BODY_ONLY_TOKEN").strip()
+        self.assertEqual(len(out.splitlines()), 1, out)
+
     def test_lint_warns_on_length_and_ignores_external_links_in_strict_mode(self):
         mem = self.workspace / "memory"
         self.memory_entry(mem, "one.md")
@@ -456,8 +482,79 @@ class SaveModeTests(unittest.TestCase):
         out = self.run_script("session-index.py", "--workspace", self.workspace,
                               "--transcript-dir", transcripts, "--db", db, "--prune-missing")
         self.assertIn("清理 1 个缺失文件", out)
+        self.assertIn("已重建 FTS 并 VACUUM", out)
+        import sqlite3
+        conn = sqlite3.connect(db)
+        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
+        conn.close()
         self.assertEqual(json.loads(self.run_script("session-search.py", "--workspace", self.workspace,
                                                     "--db", db, "--sessions", "--json")), [])
+
+    def test_session_index_archive_before_prune_and_search(self):
+        transcripts = self.workspace / "transcripts"
+        transcripts.mkdir()
+        self.state.mkdir(parents=True, exist_ok=True)
+        db = self.state / "sessions.db"
+        archive_dir = self.state / "session-archive"
+
+        def row(uid, text, ts):
+            return {"type": "user", "sessionId": "s1", "timestamp": ts, "uuid": uid,
+                    "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+        old_ts = (self.now - timedelta(days=30)).isoformat()
+        (transcripts / "s1.jsonl").write_text(
+            json.dumps(row("u1", "ARCHIVED_ONLY_MARKER", old_ts), ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        self.run_script("session-index.py", "--workspace", self.workspace,
+                        "--transcript-dir", transcripts, "--db", db)
+        # --archive-missing 必须配合清理参数
+        self.run_script("session-index.py", "--workspace", self.workspace,
+                        "--transcript-dir", transcripts, "--db", db, "--archive-missing", status=2)
+        (transcripts / "s1.jsonl").unlink()
+        out = self.run_script("session-index.py", "--workspace", self.workspace,
+                              "--transcript-dir", transcripts, "--db", db,
+                              "--prune-missing", "--archive-missing")
+        self.assertIn("已归档 1 条", out)
+        self.assertIn("清理前快照 sessions.db.pre-prune.bak", out)
+        snapshot = self.state / "sessions.db.pre-prune.bak"
+        self.assertTrue(snapshot.is_file())
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        import sqlite3
+        conn = sqlite3.connect(snapshot)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
+        conn.close()
+        archives = list(archive_dir.glob("*.jsonl.gz"))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(archives[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(archive_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(json.loads(self.run_script(
+            "session-search.py", "--workspace", self.workspace, "--db", db, "--json",
+            "ARCHIVED_ONLY_MARKER")), [])
+        hits = json.loads(self.run_script(
+            "session-search.py", "--workspace", self.workspace, "--db", db, "--json",
+            "--include-archives", "ARCHIVED_ONLY_MARKER"))
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["file"], str(archives[0]))
+        self.assertIn("ARCHIVED_ONLY_MARKER", hits[0]["snippet"])
+        hits = json.loads(self.run_script(
+            "session-search.py", "--workspace", self.workspace, "--db", db, "--json",
+            "--archive-dir", archive_dir, "--session", "s1", "ARCHIVED_ONLY_MARKER"))
+        self.assertEqual(len(hits), 1)
+
+        # --prune-older-than 也会先归档再删
+        (transcripts / "s2.jsonl").write_text(
+            json.dumps(row("u2", "OLDER_ARCHIVED_MARKER", old_ts), ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        self.run_script("session-index.py", "--workspace", self.workspace,
+                        "--transcript-dir", transcripts, "--db", db)
+        out = self.run_script("session-index.py", "--workspace", self.workspace,
+                              "--transcript-dir", transcripts, "--db", db,
+                              "--prune-older-than", "7", "--archive-missing")
+        self.assertIn("已归档 1 条", out)
+        hits = json.loads(self.run_script(
+            "session-search.py", "--workspace", self.workspace, "--db", db, "--json",
+            "--include-archives", "OLDER_ARCHIVED_MARKER"))
+        self.assertEqual(len(hits), 1)
 
     def test_session_index_prune_older_than(self):
         transcripts = self.workspace / "transcripts"
@@ -481,6 +578,11 @@ class SaveModeTests(unittest.TestCase):
                               "--transcript-dir", transcripts, "--db", db,
                               "--prune-older-than", "7")
         self.assertIn("清理 1 条过旧消息", out)
+        self.assertIn("已重建 FTS 并 VACUUM", out)
+        import sqlite3
+        conn = sqlite3.connect(db)
+        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
+        conn.close()
         self.assertEqual(json.loads(self.run_script(
             "session-search.py", "--workspace", self.workspace, "--db", db, "--json", "old marker")), [])
         hits = json.loads(self.run_script(
@@ -715,6 +817,23 @@ class SaveModeTests(unittest.TestCase):
             sys.argv = old_argv
         self.assertEqual(calls, [False])
 
+    def test_handoff_archive_max_bytes_prefers_finished_and_old(self):
+        active = "活跃" * 800
+        finished = "已终止" * 500
+        self.handoff.write_text(
+            "# Handoff\n## 当前主线\n"
+            f"- **活跃项目（12-26，进行中）**：{active}\n"
+            f"- **旧项目（12-20，已终止）**：{finished}\n"
+            "## 最近决定\n- 2999-01-01：future note\n", encoding="utf-8")
+        total = len(self.handoff.read_bytes())
+        self.run_script("handoff-archive.py", "--workspace", self.workspace,
+                        "--max-bytes", total - 1000)
+        kept = self.handoff.read_text(encoding="utf-8")
+        self.assertIn("活跃项目", kept)
+        self.assertNotIn("旧项目", kept)
+        archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
+        self.assertIn("旧项目", archive)
+
     def test_handoff_archive_emergency_blocks_and_rollback(self):
         # SECTIONS 缩进子行整块移动
         self.handoff.write_text(
@@ -771,6 +890,32 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
         self.assertEqual(archive_path.read_bytes(), archive_before)
         self.assertIn("fresh fact", self.handoff.read_text(encoding="utf-8"))
+
+    def test_maintenance_warns_large_mainline_and_rescues_early(self):
+        mem = self.workspace / "memory"
+        self.memory_entry(mem, "note.md")
+        (mem / "MEMORY.md").write_text("- [note](note.md) — Release schedule\n", encoding="utf-8")
+        self.handoff.write_text(
+            "# Handoff\n## 当前主线\n- **大项目（12-26，进行中）**：" + "细节" * 900 + "\n",
+            encoding="utf-8")
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace, "--dry-run")
+        self.assertIn("主线条目过大", report)
+        self.assertIn("大项目", report)
+        # 超过 10,000 B 即触发救援（旧逻辑要等到 11,800 B），且优先搬无日期旧决定而非活跃主线
+        self.handoff.write_text(
+            "# Handoff\n## 当前主线\n- **大项目（12-26，进行中）**：" + "细节" * 900 + "\n"
+            "## 最近决定\n- 无日期旧决定：" + "旧" * 1800 + "\n", encoding="utf-8")
+        before = len(self.handoff.read_bytes())
+        self.assertGreater(before, 10_000)
+        self.assertLess(before, 11_800)
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace, "--archive")
+        self.assertIn("结果：OK", report)
+        kept = self.handoff.read_text(encoding="utf-8")
+        self.assertIn("大项目", kept)
+        self.assertNotIn("无日期旧决定", kept)
+        self.assertLessEqual(len(self.handoff.read_bytes()), 9_000)
+        archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
+        self.assertIn("无日期旧决定", archive)
 
     def test_maintenance_dry_run_and_auto_archive_headroom(self):
         mem = self.workspace / "memory"
@@ -862,6 +1007,30 @@ class SaveModeTests(unittest.TestCase):
         self.assertIn("未找到备份工具", report)
         self.assertIn("结果：OK", report)
         self.assertFalse((self.state / "handoff-store" / "HANDOFF.md").exists())
+
+    def test_maintenance_backup_r2_upload_is_explicit(self):
+        mem = self.workspace / "memory"
+        self.memory_entry(mem, "note.md")
+        (mem / "MEMORY.md").write_text("- [note](note.md) — note\n", encoding="utf-8")
+        record = self.workspace / "backup-argv.json"
+        fake = self.workspace / "fake-backup.py"
+        fake.write_text(
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "pathlib.Path(r'" + str(record) + "').write_text(json.dumps(args))\n"
+            "out = pathlib.Path(args[args.index('--out') + 1])\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'save-mode-backup-test.tar.gz').write_bytes(b'x')\n",
+            encoding="utf-8")
+        out = self.workspace / "backups"
+        for extra in ([], ["--no-r2-upload"], ["--r2-upload"], ["--upload-r2"]):
+            report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace,
+                                     "--backup", "--backup-tool", fake, "--backup-dir", out, *extra)
+            self.assertIn("结果：OK", report)
+            recorded = json.loads(record.read_text(encoding="utf-8"))
+            self.assertIn("--workspace", recorded)
+            self.assertIn("--out", recorded)
+            self.assertEqual("--r2-upload" in recorded, extra in (["--r2-upload"], ["--upload-r2"]), extra)
 
     def test_capture_redacts_and_dedupes_by_original_timestamp(self):
         first = self.reply('password="two words" <system-reminder>not a prompt</system-reminder>',
