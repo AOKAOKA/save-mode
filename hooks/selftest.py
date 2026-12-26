@@ -527,6 +527,16 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(len(archives), 1)
         self.assertEqual(archives[0].stat().st_mode & 0o777, 0o600)
         self.assertEqual(archive_dir.stat().st_mode & 0o777, 0o700)
+        manifest_path = archive_dir / "manifest.json"
+        self.assertTrue(manifest_path.is_file())
+        self.assertEqual(manifest_path.stat().st_mode & 0o777, 0o600)
+        import hashlib
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest), 1)
+        self.assertEqual(manifest[0]["file"], archives[0].name)
+        self.assertEqual(manifest[0]["rows"], 1)
+        self.assertEqual(manifest[0]["sha256"], hashlib.sha256(archives[0].read_bytes()).hexdigest())
+        self.assertEqual(manifest[0]["sources"], [str(transcripts / "s1.jsonl")])
         self.assertEqual(json.loads(self.run_script(
             "session-search.py", "--workspace", self.workspace, "--db", db, "--json",
             "ARCHIVED_ONLY_MARKER")), [])
@@ -535,11 +545,23 @@ class SaveModeTests(unittest.TestCase):
             "--include-archives", "ARCHIVED_ONLY_MARKER"))
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["file"], str(archives[0]))
+        self.assertEqual(hits[0]["source_file"], str(transcripts / "s1.jsonl"))
         self.assertIn("ARCHIVED_ONLY_MARKER", hits[0]["snippet"])
         hits = json.loads(self.run_script(
             "session-search.py", "--workspace", self.workspace, "--db", db, "--json",
             "--archive-dir", archive_dir, "--session", "s1", "ARCHIVED_ONLY_MARKER"))
         self.assertEqual(len(hits), 1)
+        # --only-archives 不查 sessions.db（db 不存在也能搜）
+        hits = json.loads(self.run_script(
+            "session-search.py", "--workspace", self.workspace, "--db", self.state / "missing.db",
+            "--json", "--only-archives", "--archive-dir", archive_dir, "ARCHIVED_ONLY_MARKER"))
+        self.assertEqual(len(hits), 1)
+        stats = json.loads(self.run_script(
+            "session-search.py", "--workspace", self.workspace, "--db", db, "--json",
+            "--stats", "--archive-dir", archive_dir))
+        self.assertEqual(stats["archives"], 1)
+        self.assertEqual(stats["archive_rows"], 1)
+        self.assertGreater(stats["archive_size_bytes"], 0)
 
         # --prune-older-than 也会先归档再删
         (transcripts / "s2.jsonl").write_text(
@@ -1023,14 +1045,43 @@ class SaveModeTests(unittest.TestCase):
             "(out / 'save-mode-backup-test.tar.gz').write_bytes(b'x')\n",
             encoding="utf-8")
         out = self.workspace / "backups"
-        for extra in ([], ["--no-r2-upload"], ["--r2-upload"], ["--upload-r2"]):
+        cases = (([], None), (["--no-r2-upload"], False),
+                 (["--r2-upload"], True), (["--upload-r2"], True))
+        for extra, expect in cases:
             report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace,
                                      "--backup", "--backup-tool", fake, "--backup-dir", out, *extra)
             self.assertIn("结果：OK", report)
             recorded = json.loads(record.read_text(encoding="utf-8"))
             self.assertIn("--workspace", recorded)
             self.assertIn("--out", recorded)
-            self.assertEqual("--r2-upload" in recorded, extra in (["--r2-upload"], ["--upload-r2"]), extra)
+            if expect is None:
+                self.assertNotIn("--r2-upload", recorded, extra)
+                self.assertNotIn("--no-r2-upload", recorded, extra)
+            elif expect:
+                self.assertIn("--r2-upload", recorded, extra)
+                self.assertNotIn("--no-r2-upload", recorded, extra)
+            else:
+                self.assertIn("--no-r2-upload", recorded, extra)
+                self.assertNotIn("--r2-upload", recorded, extra)
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace,
+                                 "--backup", "--backup-tool", fake, "--backup-dir", out,
+                                 "--backup-keep", "3")
+        self.assertIn("结果：OK", report)
+        recorded = json.loads(record.read_text(encoding="utf-8"))
+        self.assertIn("--keep", recorded)
+        self.assertEqual(recorded[recorded.index("--keep") + 1], "3")
+
+    def test_maintenance_warns_when_archive_dir_grows(self):
+        mem = self.workspace / "memory"
+        self.memory_entry(mem, "note.md")
+        (mem / "MEMORY.md").write_text("- [note](note.md) — note\n", encoding="utf-8")
+        archive_dir = self.state / "session-archive"
+        archive_dir.mkdir(parents=True)
+        for i in range(201):
+            (archive_dir / f"20260101-000000-old-{i:03d}.jsonl.gz").write_bytes(b"x")
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace, "--dry-run")
+        self.assertIn("会话归档：201 个文件", report)
+        self.assertIn("超过提醒阈值", report)
 
     def test_capture_redacts_and_dedupes_by_original_timestamp(self):
         first = self.reply('password="two words" <system-reminder>not a prompt</system-reminder>',

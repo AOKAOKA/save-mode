@@ -81,7 +81,7 @@ python3 -I hooks/session-search.py --any 关键词一 关键词二
 - 检索方式：纯字母数字/中文且长度 ≥3 的词走 FTS trigram（0 命中不做多余 LIKE 全表回扫）；含连字符/点等标点（如 `deepseek-v4.1`）、短词或 1–2 字中文自动走 `LIKE` 子串匹配（trigram 会按标点切分词元，LIKE 才能保证型号名召回）。
 - 库在 `assistant/.hooks/sessions.db`，权限 0600；不要放进共享目录、备份或仓库。
 - 首次需手动建库；之后 `save-mode-maintenance.py` 在库存在时自动增量，`--session-index` 可强制创建，`--skip-session-index` 可跳过。
-- `--prune-missing` 清理已删除 jsonl 的残留行；`--prune-older-than DAYS` 删除超过 N 天的消息；两者清理后都会重建 FTS5（`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`）再 `VACUUM`，否则旧 FTS 段不会回收空间。清理前默认用 `VACUUM INTO` 在库旁留一份 `sessions.db.pre-prune.bak` 快照（0600，可用 `--no-pre-prune-snapshot` 关闭）；加 `--archive-missing`（别名 `--archive-pruned`）会先把待删行导出为私有 `assistant/.hooks/session-archive/` 下的 `*.jsonl.gz`（目录 0700、文件 0600）再删，可用 `--archive-dir` 指定目录。`--sessions` 列出会话；`--stats` 查看索引数量、体积和最后索引时间；`--prefer-text` 让结论优先于工具输出；`--any` 改为匹配任一关键词；`--include-archives`（或 `--archive-dir DIR`）额外按需扫描导出的 gzip 归档（只读、有大小与行数上限）。
+- `--prune-missing` 清理已删除 jsonl 的残留行；`--prune-older-than DAYS` 删除超过 N 天的消息；两者清理后都会重建 FTS5（`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`）再 `VACUUM`，否则旧 FTS 段不会回收空间。清理前默认用 `VACUUM INTO` 在库旁留一份 `sessions.db.pre-prune.bak` 快照（0600，可用 `--no-pre-prune-snapshot` 关闭）；加 `--archive-missing`（别名 `--archive-pruned`）会先把待删行导出为私有 `assistant/.hooks/session-archive/` 下的 `*.jsonl.gz`（目录 0700、文件 0600）再删，并在同目录 `manifest.json`（0600）追加时间、文件名、来源、行数与 sha256，可用 `--archive-dir` 指定目录。`--sessions` 列出会话；`--stats` 查看索引数量、体积和最后索引时间（并统计归档文件数/体积/manifest 行数）；`--prefer-text` 让结论优先于工具输出；`--any` 改为匹配任一关键词；`--include-archives`（或 `--archive-dir DIR`）额外按需扫描导出的 gzip 归档（只读、有大小与行数上限，命中带 `source_file` 原路径）；`--only-archives` 只搜归档不查 `sessions.db`。
 
 ## 会话预览（单独启用）
 
@@ -124,7 +124,7 @@ python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools
 - 归档安全性：先原子写入 `HANDOFF-archive.md`（0600），再通过 `handoff-store` 版本校验更新交接条；若版本冲突（退出码 3）或保存失败，自动回滚归档文件到写入前状态。HANDOFF 或归档路径为符号链接时拒绝执行（退出码 1）。
 - `handoff-prune.py` 按修改时间保留最近 N 个 **store 版本命名格式**（`<64位hex>-<24位hex>.md`）的备份文件，目录里的其它 `.md`、符号链接、子目录一律不动；写入删除在同一备份锁内完成，`--dry-run` 只打印将删除的文件。
 - `memory-index-trim.py` 默认读取记忆目录（`<workspace>/memory/` 优先，可用 `--workspace` / `--memory-dir` 指定）下的 `MEMORY-INDEX.md`（无则 `MEMORY.md`），把超长描述在首段内按 `；` 第一段、`，` 其次或硬截断压短（不会丢掉超长首段去取短尾段）；写入持 `.memory-index.lock` 原子替换。默认 `--max-chars 140`，先跑 `--dry-run` 检查。
-- `--backup` 调用 `--backup-tool` 指定的 Python 脚本，并传入 `--workspace` 与 `--out`；找不到工具时只提醒。加 `--r2-upload`（别名 `--upload-r2`）时才额外向备份工具透传同名参数，`--no-r2-upload` 显式关闭；**默认不上传**，上传由你自己的脚本负责，仓库不绑定具体云服务。备份目录取值顺序：`--backup-dir` > `$SAVE_MODE_BACKUP_DIR` > `assistant/.hooks/backup-dir`（备份工具可写入实际输出目录）> `<workspace>/backups`。备份目录内需生成 `*.tar.gz` 或 `*.tgz` 文件才会被「备份年龄」检查识别。
+- `--backup` 调用 `--backup-tool` 指定的 Python 脚本，并传入 `--workspace` 与 `--out`；找不到工具时只提醒。加 `--backup-keep N` 时透传 `--keep N`（默认由备份工具决定，本仓库备份工具默认 5）。加 `--r2-upload`（别名 `--upload-r2`）时向备份工具透传 `--r2-upload`，加 `--no-r2-upload` 时显式透传 `--no-r2-upload`，都不传则保持工具默认（本仓库备份工具默认仅本地）；上传由你自己的脚本负责，仓库不绑定具体云服务。备份目录取值顺序：`--backup-dir` > `$SAVE_MODE_BACKUP_DIR` > `assistant/.hooks/backup-dir`（备份工具可写入实际输出目录）> `<workspace>/backups`。备份目录内需生成 `*.tar.gz` 或 `*.tgz` 文件才会被「备份年龄」检查识别。
 
 ## 本地验证
 

@@ -37,6 +37,8 @@ RESCUE_BYTES = 10_000
 RESCUE_LINES = 100
 RESCUE_TARGET = 9_000
 SESSION_DB_WARN_MB = 300
+ARCHIVE_WARN_COUNT = 200
+ARCHIVE_WARN_MB = 100
 
 
 def run(cmd: list[str], timeout: int = 180) -> tuple[int, str, str]:
@@ -131,10 +133,12 @@ def main() -> int:
     parser.add_argument("--skip-session-index", action="store_true", help="跳过会话索引增量更新")
     parser.add_argument("--archive", action="store_true", help="运行交接条自动归档")
     parser.add_argument("--backup", action="store_true", help="调用备份工具生成新备份（默认仅本地）")
-    parser.add_argument("--r2-upload", "--upload-r2", dest="r2_upload", action="store_true",
+    parser.add_argument("--backup-keep", type=int, default=None,
+                        help="透传 --keep 给备份工具（默认由备份工具决定，本项目备份工具默认 5）")
+    parser.add_argument("--r2-upload", "--upload-r2", dest="r2_upload", action="store_true", default=None,
                         help="生成备份时透传 --r2-upload 上传到 R2（默认不上传）")
-    parser.add_argument("--no-r2-upload", dest="r2_upload", action="store_false", default=False,
-                        help="生成备份时不上传 R2（默认行为，显式关闭）")
+    parser.add_argument("--no-r2-upload", dest="r2_upload", action="store_false", default=None,
+                        help="生成备份时显式透传 --no-r2-upload 关闭上传")
     parser.add_argument("--mainline-days", type=int, default=14, help="交接条主线归档截止天数（透传 handoff-archive.py）")
     parser.add_argument("--archive-max-bytes", type=int, default=0, help="交接条归档后目标字节上限（0 关闭；透传 handoff-archive.py）")
     parser.add_argument("--dry-run", action="store_true", help="只预览，不删除版本、不更新索引、不执行备份")
@@ -235,14 +239,19 @@ def main() -> int:
             warnings.append(
                 f"会话索引 {size_mb:.1f} MB 超过 {SESSION_DB_WARN_MB} MB，"
                 "可用 session-index.py --rebuild --max-tool-chars 2048 --max-text-chars 4096 重建，"
-                "或用 --prune-older-than DAYS 清理过旧消息"
+                "或用 --prune-older-than DAYS --archive-missing 清理过旧消息（先归档再删）"
             )
     archive_dir = ws / "assistant" / ".hooks" / "session-archive"
     if archive_dir.is_dir():
-        archives = sorted(p for p in archive_dir.glob("*.jsonl.gz") if p.is_file())
+        archives = sorted(p for p in archive_dir.glob("*.jsonl.gz") if p.is_file() and not p.is_symlink())
         if archives:
             archive_mb = sum(p.stat().st_size for p in archives) / 1024 / 1024
             print(f"会话归档：{len(archives)} 个文件，{archive_mb:.1f} MB")
+            if len(archives) > ARCHIVE_WARN_COUNT or archive_mb > ARCHIVE_WARN_MB:
+                warnings.append(
+                    f"会话归档 {len(archives)} 个 / {archive_mb:.1f} MB 超过提醒阈值"
+                    f"（{ARCHIVE_WARN_COUNT} 个 / {ARCHIVE_WARN_MB} MB），可检查/清理旧归档"
+                )
 
     # 7. 预览
     rc, out, err = run([sys.executable, "-I", str(HERE / "session-start-context.py"),
@@ -260,8 +269,12 @@ def main() -> int:
             else:
                 backup_cmd = [sys.executable, "-I", str(tool),
                               "--workspace", str(ws), "--out", str(backup_dir)]
-                if args.r2_upload:
+                if args.backup_keep is not None:
+                    backup_cmd.extend(["--keep", str(args.backup_keep)])
+                if args.r2_upload is True:
                     backup_cmd.append("--r2-upload")
+                elif args.r2_upload is False:
+                    backup_cmd.append("--no-r2-upload")
                 rc, out, err = run(backup_cmd, timeout=300)
                 print(f"生成备份：{out or err}")
                 if rc != 0:

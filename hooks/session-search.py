@@ -81,6 +81,7 @@ def search_archives(archive_dir, words, *, any_terms, limit, session, role, afte
                     hits.append({
                         "session_id": str(row.get("session_id") or ""),
                         "file": str(path),
+                        "source_file": row.get("file"),
                         "seq": int(row.get("seq") or line_no),
                         "role": str(row.get("role") or "?"),
                         "tool_name": row.get("tool_name"),
@@ -94,6 +95,27 @@ def search_archives(archive_dir, words, *, any_terms, limit, session, role, afte
         except (OSError, EOFError):
             continue
     return hits
+
+
+def archive_stats(archive_dir):
+    """Count exported archives and sum sizes/rows (rows from manifest when present)."""
+    if not archive_dir.is_dir():
+        return {"archives": 0, "archive_size_mb": 0.0, "archive_size_bytes": 0, "archive_rows": 0}
+    files = [p for p in archive_dir.glob("*.jsonl.gz") if p.is_file() and not p.is_symlink()]
+    size = sum(p.stat().st_size for p in files)
+    rows = 0
+    manifest = archive_dir / "manifest.json"
+    if manifest.is_file() and not manifest.is_symlink():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            names = {p.name for p in files}
+            if isinstance(data, list):
+                rows = sum(int(item.get("rows") or 0) for item in data
+                           if isinstance(item, dict) and item.get("file") in names)
+        except (OSError, ValueError, TypeError):
+            rows = 0
+    return {"archives": len(files), "archive_size_mb": round(size / 1024 / 1024, 1),
+            "archive_size_bytes": size, "archive_rows": rows}
 
 
 def parse_when(value, *, end=False):
@@ -202,6 +224,8 @@ def main():
     parser.add_argument("--include-archives", action="store_true",
                         help="also scan pruned-row gzip archives (default: assistant/.hooks/session-archive)")
     parser.add_argument("--archive-dir", type=Path, help="archive directory (implies --include-archives)")
+    parser.add_argument("--only-archives", action="store_true",
+                        help="search only exported gzip archives, without querying sessions.db")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("terms", nargs="*")
     args = parser.parse_args()
@@ -211,8 +235,10 @@ def main():
         parser.error("--context must be between 0 and 5")
     if args.sessions and args.stats:
         parser.error("--sessions 和 --stats 只能选一个")
-    if (args.sessions or args.stats) and (args.include_archives or args.archive_dir):
-        parser.error("--include-archives 只用于关键词搜索")
+    if args.sessions and (args.include_archives or args.archive_dir or args.only_archives):
+        parser.error("--sessions 不支持归档选项")
+    if args.stats and args.only_archives:
+        parser.error("--only-archives 只用于关键词搜索")
     if args.stats and (args.terms or args.session or args.role or args.after or args.before or args.prefer_text or args.any):
         parser.error("--stats 不接受关键词或搜索过滤")
     if args.sessions and args.terms:
@@ -225,21 +251,25 @@ def main():
 
     workspace = workspace_root(args.workspace)
     db = (args.db or default_db(workspace)).resolve()
-    if not db.is_file():
+    only_archives = args.only_archives
+    if not db.is_file() and not only_archives:
         print(f"会话索引不存在：{db}\n先运行：python3 -I hooks/session-index.py --workspace {workspace}",
               file=sys.stderr)
         return 1
     after = parse_when(args.after) if args.after else None
     before = parse_when(args.before, end=True) if args.before else None
-    conn = sqlite3.connect(db)
+    conn = sqlite3.connect(db) if db.is_file() else None
+    use_like = False
     try:
-        conn.execute("PRAGMA query_only=ON")
+        if conn is not None:
+            conn.execute("PRAGMA query_only=ON")
         if args.stats:
             row = conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0), MIN(ts), MAX(ts) FROM messages"
             ).fetchone()
             sessions = conn.execute("SELECT COUNT(DISTINCT session_id) FROM messages").fetchone()[0]
             files, indexed_at = conn.execute("SELECT COUNT(*), MAX(indexed_at) FROM files").fetchone()
+            archive_dir = (args.archive_dir or default_archive_dir(workspace)).resolve()
             info = {
                 "path": str(db),
                 "size_mb": round(db.stat().st_size / 1024 / 1024, 1),
@@ -250,6 +280,7 @@ def main():
                 "last": datetime.fromtimestamp(row[3], BEIJING).strftime("%Y-%m-%d %H:%M:%S") if row[3] else None,
                 "files": files,
                 "last_indexed": datetime.fromtimestamp(indexed_at, BEIJING).strftime("%Y-%m-%d %H:%M:%S") if indexed_at else None,
+                **archive_stats(archive_dir),
             }
             if args.json:
                 print(json.dumps(info, ensure_ascii=False, indent=2))
@@ -258,6 +289,7 @@ def main():
                 print(f"会话：{sessions}   消息：{info['messages']}   字符：{info['chars'] / 1e6:.1f}M")
                 print(f"首条：{info['first'] or '—'}   末条：{info['last'] or '—'}")
                 print(f"文件：{files}   最后索引：{info['last_indexed'] or '—'}")
+                print(f"归档：{info['archives']} 个文件 / {info['archive_size_mb']} MB / {info['archive_rows']} 条")
             return 0
         if args.sessions:
             sql = ("SELECT session_id, COUNT(*), MIN(ts), MAX(ts), MIN(file) FROM messages"
@@ -282,34 +314,36 @@ def main():
                     print(f"{item['session_id']}  {item['messages']:>7}  {item['first']}  {item['last']}")
                     print(f"    {item['file']}")
             return 0
-        use_like = needs_like(words)
-        try:
-            rows = hit_rows(conn, words, use_like=use_like, limit=args.limit, session=args.session,
-                            role=args.role, after=after, before=before, prefer_text=args.prefer_text,
-                            any_terms=args.any)
-        except sqlite3.OperationalError:
-            if use_like:
-                raise
-            use_like = True
-            rows = hit_rows(conn, words, use_like=True, limit=args.limit, session=args.session,
-                            role=args.role, after=after, before=before, prefer_text=args.prefer_text,
-                            any_terms=args.any)
         hits = []
-        for row in rows:
-            _, session_id, file, seq, role, ts, tool_name, content = row
-            hits.append({
-                "session_id": session_id,
-                "file": file,
-                "seq": seq,
-                "role": role,
-                "tool_name": tool_name,
-                "time": datetime.fromtimestamp(ts, BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
-                "snippet": make_snippet(content, words),
-                "context": context_rows(conn, file, seq, args.context),
-            })
+        if not only_archives:
+            use_like = needs_like(words)
+            try:
+                rows = hit_rows(conn, words, use_like=use_like, limit=args.limit, session=args.session,
+                                role=args.role, after=after, before=before, prefer_text=args.prefer_text,
+                                any_terms=args.any)
+            except sqlite3.OperationalError:
+                if use_like:
+                    raise
+                use_like = True
+                rows = hit_rows(conn, words, use_like=True, limit=args.limit, session=args.session,
+                                role=args.role, after=after, before=before, prefer_text=args.prefer_text,
+                                any_terms=args.any)
+            for row in rows:
+                _, session_id, file, seq, role, ts, tool_name, content = row
+                hits.append({
+                    "session_id": session_id,
+                    "file": file,
+                    "seq": seq,
+                    "role": role,
+                    "tool_name": tool_name,
+                    "time": datetime.fromtimestamp(ts, BEIJING).strftime("%Y-%m-%d %H:%M:%S"),
+                    "snippet": make_snippet(content, words),
+                    "context": context_rows(conn, file, seq, args.context),
+                })
     finally:
-        conn.close()
-    if args.include_archives or args.archive_dir:
+        if conn is not None:
+            conn.close()
+    if args.include_archives or args.archive_dir or only_archives:
         archive_dir = (args.archive_dir or default_archive_dir(workspace)).resolve()
         remaining = max(0, args.limit - len(hits))
         hits.extend(search_archives(archive_dir, words, any_terms=args.any, limit=remaining,
@@ -331,7 +365,7 @@ def main():
             tool = f" {item['tool_name']}" if item["tool_name"] else ""
             print(f"    ↳ {item['role']}{tool}: {' '.join(item['text'].split())[:160]}")
         print()
-    mode = "LIKE" if use_like else "FTS"
+    mode = "归档" if only_archives else ("LIKE" if use_like else "FTS")
     print(f"{len(hits)} 条命中（{mode}）")
     return 0
 

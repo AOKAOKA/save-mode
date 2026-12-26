@@ -287,7 +287,25 @@ def _archive_path(archive_dir, stamp, label):
     return target
 
 
-def write_archive(archive_dir, stamp, label, rows):
+def update_manifest(archive_dir, entry):
+    """Append one archive entry to manifest.json (atomic, private)."""
+    manifest = archive_dir / "manifest.json"
+    entries = []
+    if manifest.is_file() and not manifest.is_symlink():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                entries = data
+        except (OSError, ValueError):
+            entries = []
+    entries.append(entry)
+    tmp = manifest.with_name(manifest.name + ".tmp")
+    tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, manifest)
+
+
+def write_archive(archive_dir, stamp, label, rows, sources=None):
     """Write redacted rows to a private gzip JSONL archive; returns (path, count)."""
     private_dir(archive_dir)
     target = _archive_path(archive_dir, stamp, label)
@@ -306,6 +324,15 @@ def write_archive(archive_dir, stamp, label, rows):
         except OSError:
             pass
         raise
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    update_manifest(archive_dir, {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "file": target.name,
+        "label": label,
+        "rows": count,
+        "sha256": digest,
+        "sources": list(sources or []),
+    })
     return target, count
 
 
@@ -404,7 +431,8 @@ def main():
                             if rows:
                                 target, count = write_archive(
                                     archive_dir, stamp, Path(path).stem,
-                                    (archive_row(row, path) for row in rows))
+                                    (archive_row(row, path) for row in rows),
+                                    sources=[path])
                                 archived_files += 1
                                 archived_rows += count
                                 if args.verbose:
@@ -420,7 +448,8 @@ def main():
                             "FROM messages WHERE ts > 0 AND ts < ? ORDER BY ts", (cutoff,)).fetchall()
                         target, count = write_archive(
                             archive_dir, stamp, f"older-than-{args.prune_older_than}d",
-                            (archive_row(row[:7], row[7]) for row in old_rows))
+                            (archive_row(row[:7], row[7]) for row in old_rows),
+                            sources=sorted({row[7] for row in old_rows}))
                         archived_files += 1
                         archived_rows += count
                         if args.verbose:
