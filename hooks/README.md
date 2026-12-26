@@ -17,7 +17,7 @@
 | `session-start-context.py` / `session-ack.py` | 按需查看待阅数量、标记已阅（默认按 `session_id`→`ts` 映射确认，晚结束会话不漏看，兼容旧时间戳）；不注入对话片段 |
 | `handoff-archive.py` | 归档带日期的决定/坑与主线（含缩进子行；主线裸 `MM-DD` 需 `--allow-short-date`）；`--max-bytes` 超限强搬兜底；先写归档再存交接条、冲突回滚；拒绝 symlink |
 | `handoff-prune.py` | 按 mtime 保留最近 N 个 store 版本命名格式的 `.md`（不动其它文件），持锁删除；`--dry-run` 预览 |
-| `save-mode-maintenance.py` | 一条命令检查交接条字节（12,000 B）与行数（120 行）余量（余量 <1,500 B 或单条主线 >1,000 B 提醒）、清理旧版本（默认 50）、记忆 lint、索引同步 dry-run、会话索引（含归档数量/体积统计，超过 200 个或 100 MB 提醒）、预览与备份年龄（`*.tar.gz`/`*.tgz`）；支持 `--dry-run`、`--archive`（>10,000 B 或 >100 行时自动按 `--max-bytes 9000` 兜底归档，优先搬已完成/旧日期/非主线/大条目）、`--mainline-days`、`--archive-max-bytes`、`--backup`（默认仅本地；加 `--backup-keep N` 透传 `--keep`，加 `--r2-upload`/`--upload-r2` 透传上传，`--no-r2-upload` 显式透传关闭） |
+| `save-mode-maintenance.py` | 一条命令检查交接条字节（12,000 B）与行数（120 行）余量（余量 <1,500 B 或单条主线 >1,000 B 提醒）、清理旧版本（默认 50）、记忆 lint、索引同步 dry-run、会话索引（含归档数量/体积统计，超过 200 个或 100 MB 提醒）、会话 jsonl 增量快照（`session-snapshots/`，超过 100 个或 500 MB 提醒，`--skip-session-snapshots` 关闭）、预览与备份年龄（`*.tar.gz`/`*.tgz`）；支持 `--dry-run`、`--archive`（>10,000 B 或 >100 行时自动按 `--max-bytes 9000` 兜底归档，优先搬已完成/旧日期/非主线/大条目）、`--mainline-days`、`--archive-max-bytes`、`--backup`（默认仅本地；加 `--backup-keep N` 透传 `--keep`，加 `--r2-upload`/`--upload-r2` 透传上传，`--no-r2-upload` 显式透传关闭） |
 | `handoff-inject.py` | 可选的有界正文导出；使用单行路径时不要同时启用 |
 
 `MEMORY.md` 是每会话注入的热记忆（建议 ≤3000 字），`MEMORY-INDEX.md` 是保存其余条目的冷索引；检索默认查两份，新条目默认进冷索引。热记忆只放常驻规则、当前主线、跨任务偏好。

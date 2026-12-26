@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""存档模式维护入口：交接条余量、备份、记忆、会话索引、预览、备份年龄。
+"""存档模式维护入口：交接条余量、备份、记忆、会话索引/快照、预览、备份年龄。
 
 不绑定任何具体备份服务：`--backup` 调用 `--backup-tool` 指定的 Python 脚本，
 默认查找 `<workspace>/assistant/tools/save-mode-backup.py`；找不到时只提醒，
@@ -19,7 +19,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gzip
+import hashlib
+import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +43,80 @@ RESCUE_TARGET = 9_000
 SESSION_DB_WARN_MB = 300
 ARCHIVE_WARN_COUNT = 200
 ARCHIVE_WARN_MB = 100
+SNAPSHOT_WARN_COUNT = 100
+SNAPSHOT_WARN_MB = 500
+
+
+def transcript_dir_for(ws: Path) -> Path:
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    slug = re.sub(r"[^a-zA-Z0-9-]", "-", str(ws))
+    return config / "projects" / slug
+
+
+def snapshot_transcripts(ws: Path, snapshot_dir: Path, *, dry_run: bool) -> tuple[int, int]:
+    """Incrementally gzip live transcript jsonl files into a private snapshot dir.
+
+    Returns (updated, unchanged). Snapshots whose source disappeared are kept.
+    """
+    source_dir = transcript_dir_for(ws)
+    if not source_dir.is_dir():
+        return 0, 0
+    state_path = snapshot_dir / "snapshots.json"
+    state: dict = {}
+    if state_path.is_file() and not state_path.is_symlink():
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                state = data
+        except (OSError, ValueError):
+            state = {}
+    files = sorted(p for p in source_dir.glob("*.jsonl") if p.is_file() and not p.is_symlink())
+    updated = unchanged = 0
+    changed = False
+    if not dry_run:
+        snapshot_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(snapshot_dir, 0o700)
+        except OSError:
+            pass
+    for path in files:
+        info = path.stat()
+        entry = state.get(path.name) if isinstance(state.get(path.name), dict) else None
+        if entry and entry.get("size") == info.st_size and entry.get("mtime") == info.st_mtime:
+            unchanged += 1
+            continue
+        if dry_run:
+            updated += 1
+            continue
+        data = path.read_bytes()
+        target = snapshot_dir / (path.name + ".gz")
+        tmp = target.with_name(target.name + ".tmp")
+        try:
+            with gzip.open(tmp, "wb") as stream:
+                stream.write(data)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        state[path.name] = {
+            "size": len(data),
+            "mtime": info.st_mtime,
+            "source_sha256": hashlib.sha256(data).hexdigest(),
+            "snapshot": target.name,
+            "snapshotted_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        updated += 1
+        changed = True
+    if changed:
+        tmp_state = state_path.with_name(state_path.name + ".tmp")
+        tmp_state.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp_state, 0o600)
+        os.replace(tmp_state, state_path)
+    return updated, unchanged
 
 
 def run(cmd: list[str], timeout: int = 180) -> tuple[int, str, str]:
@@ -131,6 +209,8 @@ def main() -> int:
     parser.add_argument("--backup-max-age", type=int, default=7, help="备份超过多少天提醒")
     parser.add_argument("--session-index", action="store_true", help="即使索引库尚不存在也创建会话索引")
     parser.add_argument("--skip-session-index", action="store_true", help="跳过会话索引增量更新")
+    parser.add_argument("--skip-session-snapshots", action="store_true",
+                        help="跳过把现存会话 jsonl 增量快照到 assistant/.hooks/session-snapshots/")
     parser.add_argument("--archive", action="store_true", help="运行交接条自动归档")
     parser.add_argument("--backup", action="store_true", help="调用备份工具生成新备份（默认仅本地）")
     parser.add_argument("--backup-keep", type=int, default=None,
@@ -252,6 +332,28 @@ def main() -> int:
                     f"会话归档 {len(archives)} 个 / {archive_mb:.1f} MB 超过提醒阈值"
                     f"（{ARCHIVE_WARN_COUNT} 个 / {ARCHIVE_WARN_MB} MB），可检查/清理旧归档"
                 )
+
+    # 6b. 会话 jsonl 快照（ccc 可能清理旧 jsonl 时保留原始副本）
+    snapshot_dir = ws / "assistant" / ".hooks" / "session-snapshots"
+    if args.skip_session_snapshots:
+        print("会话快照：已跳过")
+    else:
+        updated, unchanged = snapshot_transcripts(ws, snapshot_dir, dry_run=args.dry_run)
+        if args.dry_run:
+            print(f"[dry-run] 会话快照：将更新 {updated} 个 jsonl（未变 {unchanged}）")
+        else:
+            print(f"会话快照：更新 {updated} 个 jsonl，未变 {unchanged} 个")
+        if snapshot_dir.is_dir():
+            snaps = sorted(p for p in snapshot_dir.glob("*.jsonl.gz")
+                           if p.is_file() and not p.is_symlink())
+            if snaps:
+                snap_mb = sum(p.stat().st_size for p in snaps) / 1024 / 1024
+                print(f"会话快照：{len(snaps)} 个文件，{snap_mb:.1f} MB")
+                if len(snaps) > SNAPSHOT_WARN_COUNT or snap_mb > SNAPSHOT_WARN_MB:
+                    warnings.append(
+                        f"会话快照 {len(snaps)} 个 / {snap_mb:.1f} MB 超过提醒阈值"
+                        f"（{SNAPSHOT_WARN_COUNT} 个 / {SNAPSHOT_WARN_MB} MB）"
+                    )
 
     # 7. 预览
     rc, out, err = run([sys.executable, "-I", str(HERE / "session-start-context.py"),

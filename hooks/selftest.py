@@ -1083,6 +1083,52 @@ class SaveModeTests(unittest.TestCase):
         self.assertIn("会话归档：201 个文件", report)
         self.assertIn("超过提醒阈值", report)
 
+    def test_maintenance_snapshots_live_jsonl(self):
+        import gzip
+        import re
+        mem = self.workspace / "memory"
+        self.memory_entry(mem, "note.md")
+        (mem / "MEMORY.md").write_text("- [note](note.md) — note\n", encoding="utf-8")
+        slug = re.sub(r"[^a-zA-Z0-9-]", "-", str(self.workspace))
+        tdir = self.workspace / "test-config" / "projects" / slug
+        tdir.mkdir(parents=True)
+        source = tdir / "s1.jsonl"
+        source.write_text('{"a":1}\n', encoding="utf-8")
+        snap_dir = self.state / "session-snapshots"
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace)
+        self.assertIn("会话快照：更新 1 个 jsonl", report)
+        snap = snap_dir / "s1.jsonl.gz"
+        self.assertTrue(snap.is_file())
+        self.assertEqual(snap.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(snap_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(gzip.decompress(snap.read_bytes()), source.read_bytes())
+        state = json.loads((snap_dir / "snapshots.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["s1.jsonl"]["size"], source.stat().st_size)
+        mtime = snap.stat().st_mtime
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace)
+        self.assertIn("更新 0 个 jsonl，未变 1 个", report)
+        self.assertEqual(snap.stat().st_mtime, mtime)
+        with source.open("a", encoding="utf-8") as fh:
+            fh.write('{"b":2}\n')
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace)
+        self.assertIn("会话快照：更新 1 个 jsonl", report)
+        self.assertEqual(gzip.decompress(snap.read_bytes()), source.read_bytes())
+        source.unlink()
+        self.run_script("save-mode-maintenance.py", "--workspace", self.workspace)
+        self.assertTrue(snap.is_file())
+        source.write_text('{"c":3}\n', encoding="utf-8")
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace, "--dry-run")
+        self.assertIn("[dry-run] 会话快照：将更新 1 个 jsonl", report)
+        self.assertNotEqual(gzip.decompress(snap.read_bytes()), source.read_bytes())
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace,
+                                 "--skip-session-snapshots")
+        self.assertIn("会话快照：已跳过", report)
+        for i in range(101):
+            (snap_dir / f"old-{i:03d}.jsonl.gz").write_bytes(b"x")
+        report = self.run_script("save-mode-maintenance.py", "--workspace", self.workspace, "--dry-run")
+        self.assertIn("会话快照 102 个", report)
+        self.assertIn("超过提醒阈值", report)
+
     def test_capture_redacts_and_dedupes_by_original_timestamp(self):
         first = self.reply('password="two words" <system-reminder>not a prompt</system-reminder>',
                            "Authorization: Bearer example-token", 90)

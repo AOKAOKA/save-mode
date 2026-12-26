@@ -118,7 +118,8 @@ python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools
 ```
 
 - `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 字节或 120 行报错，余量低于 1,500 字节提醒，单条「当前主线」超过 1,000 字节点名提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时；超过 300 MB 会提醒可用 `--rebuild --max-tool-chars 2048 --max-text-chars 4096` 重建，或用 `--prune-older-than DAYS` 清理过旧消息）、待阅预览和备份年龄（仅认 `*.tar.gz` / `*.tgz`）。归档、prune、索引同步子命令非零退出码会列入「提醒」。默认 workspace 遵循 `CLAUDE_PROJECT_DIR`（可 `--workspace` 指定）。
-- 维护 `--dry-run`：只预览不写入——prune 不删文件（`[dry-run] 删除 …`），不执行会话索引写库与 `--backup` 外部脚本（打印 `[dry-run] …` 提示），索引同步照旧只 dry-run；单独 `--dry-run` 不动交接条，加 `--archive --dry-run` 才额外打印将归档的条目。
+- 维护 `--dry-run`：只预览不写入——prune 不删文件（`[dry-run] 删除 …`），不执行会话索引写库、会话快照与 `--backup` 外部脚本（打印 `[dry-run] …` 提示），索引同步照旧只 dry-run；单独 `--dry-run` 不动交接条，加 `--archive --dry-run` 才额外打印将归档的条目。
+- 会话快照：维护默认把现存会话 jsonl 增量 gzip 快照到 `assistant/.hooks/session-snapshots/`（目录 0700、文件 0600，`snapshots.json` 记录 size/mtime/sha256；仅源文件变化时重写，源文件被删后快照保留；`--skip-session-snapshots` 关闭；超过 100 个文件或 500 MB 提醒）。
 - `handoff-archive.py` 默认只移动「最近决定」「最近踩过的坑」中带 `YYYY-MM-DD` 且早于 `--days` 的条目（连同缩进子行整块移动）；加 `--include-mainline`（维护 `--archive` 默认带上）时，也会归档「当前主线」中标题带**完整 `YYYY-MM-DD`** 且早于 `--mainline-days`（默认 14）的条目及缩进子行；无年份的裸 `MM-DD` 默认不动（防跨年/截止日猜错年份），确有需要时显式加 `--allow-short-date`。
 - 超限兜底 `--max-bytes`（默认 0 关闭）：按常规规则搬完仍超 `--max-bytes` 或 120 行时，继续把「最近决定／最近踩过的坑／当前主线」中尚未选中的 `- ` 条目块（无论有无日期）整块搬走，直到降到阈值内。搬运顺序：带「已终止／已完成／收官」等完成标记的条目 → 超过 7 天的旧日期条目 → 非主线无日期条目 → 主线条目（同档按体积从大到小），避免按文件顺序先搬活跃主线。维护 `--archive` 在交接条 > 10,000 字节或 > 100 行时自动带 `--max-bytes 9000` 救援（可用 `--archive-max-bytes` 指定；`--mainline-days` 透传）。
 - 归档安全性：先原子写入 `HANDOFF-archive.md`（0600），再通过 `handoff-store` 版本校验更新交接条；若版本冲突（退出码 3）或保存失败，自动回滚归档文件到写入前状态。HANDOFF 或归档路径为符号链接时拒绝执行（退出码 1）。
