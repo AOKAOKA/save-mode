@@ -12,6 +12,7 @@ import datetime
 import json
 import select
 import sys
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -76,18 +77,29 @@ def main() -> int:
         missing = object()
         current_sid = str(read_hook_payload().get("session_id") or "")
         pending = 0
+        oldest_pending = 0.0
         for record in read_rows(inbox):
             if current_sid and str(record.get("session_id") or "") == current_sid:
                 continue
+            is_pending = False
             if acked_map is not None:
-                if acked_map.get(str(record.get("session_id") or ""), missing) != record.get("ts"):
-                    pending += 1
-            elif parse_ts(record.get("ts")) > last_seen:
+                is_pending = acked_map.get(str(record.get("session_id") or ""), missing) != record.get("ts")
+            else:
+                is_pending = parse_ts(record.get("ts")) > last_seen
+            if is_pending:
                 pending += 1
+                ts = parse_ts(record.get("ts"))
+                if ts > 0 and (oldest_pending == 0.0 or ts < oldest_pending):
+                    oldest_pending = ts
     except OSError:
         return 0
     if pending:
-        print(f"有 {pending} 条待查看的会话预览：{inbox}")
+        notice = f"有 {pending} 条待查看的会话预览"
+        if oldest_pending > 0:
+            age_days = int((time.time() - oldest_pending) // 86400)
+            if age_days >= 1:
+                notice += f"（最早 {age_days} 天前）"
+        print(f"{notice}：{inbox}")
     return 0
 
 

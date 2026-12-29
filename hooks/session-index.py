@@ -469,6 +469,17 @@ def main():
                 rows = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
                 chars = conn.execute("SELECT COALESCE(SUM(LENGTH(content)), 0) FROM messages").fetchone()[0]
                 _chmod_db(db)
+                snapshot_dir = db.parent / "session-snapshots"
+                snapshotted = sum(
+                    1 for path in missing
+                    if (snapshot_dir / (Path(path).stem + ".jsonl.gz")).is_file())
+                missing_detail = ""
+                if missing and not pruned:
+                    unsnapshotted = len(missing) - snapshotted
+                    missing_detail = (
+                        f"，缺失 {len(missing)} 个旧文件"
+                        f"（{snapshotted} 个有快照兜底，{unsnapshotted} 个无快照；"
+                        "索引仍可搜索，--prune-missing 会删索引记录）")
                 print(f"会话索引：{len(files)} 个文件，{rows} 条消息，"
                       f"{chars / 1e6:.1f}M 字符，{db.stat().st_size / 1024 / 1024:.1f} MB"
                       + (f"，本次 +{total_indexed} 条" if total_indexed else "，无新增")
@@ -478,7 +489,7 @@ def main():
                       + reclaimed
                       + (f"，已归档 {archived_rows} 条到 {archive_dir}" if archived_rows else "")
                       + (f"，清理前快照 {snapshot.name}" if snapshot else "")
-                      + (f"，缺失 {len(missing)} 个旧文件（--prune-missing 清理）" if missing and not pruned else ""))
+                      + missing_detail)
             finally:
                 conn.close()
     except sqlite3.DatabaseError as exc:

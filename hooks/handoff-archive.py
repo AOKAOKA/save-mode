@@ -184,7 +184,7 @@ def _move_priority(lines: list[str], start: int, end: int, today: dt.date):
     else:
         tier = 3
     ordinal = date.toordinal() if date else 10**9
-    return (tier, ordinal if tier == 1 else 0, -size, start)
+    return (tier, ordinal if tier in (1, 3) else 0, -size, start)
 
 
 def _rollback_archive(archive: Path, old_archive: str, existed: bool) -> None:

@@ -490,6 +490,33 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.run_script("session-search.py", "--workspace", self.workspace,
                                                     "--db", db, "--sessions", "--json")), [])
 
+    def test_session_index_missing_message_distinguishes_snapshots(self):
+        transcripts = self.workspace / "transcripts"
+        transcripts.mkdir()
+        self.state.mkdir(parents=True, exist_ok=True)
+        db = self.state / "sessions.db"
+
+        def row(uid, sid, text):
+            return {"type": "user", "sessionId": sid, "timestamp": "2026-12-14T12:00:00Z",
+                    "uuid": uid, "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+        for sid in ("s1", "s2", "s3"):
+            (transcripts / f"{sid}.jsonl").write_text(
+                json.dumps(row(sid + "u", sid, "内容 " + sid), ensure_ascii=False) + "\n", encoding="utf-8")
+        self.run_script("session-index.py", "--workspace", self.workspace,
+                        "--transcript-dir", transcripts, "--db", db)
+        snap = self.state / "session-snapshots"
+        snap.mkdir(parents=True)
+        (snap / "s1.jsonl.gz").write_bytes(b"fake")
+        for sid in ("s1", "s2"):
+            (transcripts / f"{sid}.jsonl").unlink()
+        out = self.run_script("session-index.py", "--workspace", self.workspace,
+                              "--transcript-dir", transcripts, "--db", db)
+        self.assertIn("缺失 2 个旧文件", out)
+        self.assertIn("1 个有快照兜底", out)
+        self.assertIn("1 个无快照", out)
+        self.assertIn("--prune-missing 会删索引记录", out)
+
     def test_session_index_archive_before_prune_and_search(self):
         transcripts = self.workspace / "transcripts"
         transcripts.mkdir()
@@ -856,6 +883,23 @@ class SaveModeTests(unittest.TestCase):
         archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
         self.assertIn("旧项目", archive)
 
+    def test_handoff_archive_max_bytes_prefers_older_dated_mainline(self):
+        old_body = "旧主线" * 200
+        new_body = "新主线" * 400
+        self.handoff.write_text(
+            "# Handoff\n## 当前主线\n"
+            f"- **新项目（12-29，进行中）**：{new_body}\n"
+            f"- **旧项目（12-20，进行中）**：{old_body}\n", encoding="utf-8")
+        total = len(self.handoff.read_bytes())
+        # 目标只够搬走一条：先搬日期更旧的那条，即使新条目更大
+        self.run_script("handoff-archive.py", "--workspace", self.workspace,
+                        "--max-bytes", total - len(old_body.encode()) - 20)
+        kept = self.handoff.read_text(encoding="utf-8")
+        self.assertIn("新项目", kept)
+        self.assertNotIn("旧项目", kept)
+        archive = (self.assistant / "HANDOFF-archive.md").read_text(encoding="utf-8")
+        self.assertIn("旧项目", archive)
+
     def test_handoff_archive_emergency_blocks_and_rollback(self):
         # SECTIONS 缩进子行整块移动
         self.handoff.write_text(
@@ -1177,6 +1221,7 @@ class SaveModeTests(unittest.TestCase):
         ])
         (self.state / "last-seen").write_text("2000-01-01T00:00:00+00:00\n", encoding="utf-8")
         self.assertIn("有 2 条", self.run_script("session-start-context.py", event={"session_id": "current"}))
+        self.assertIn("天前", self.run_script("session-start-context.py", event={"session_id": "current"}))
         self.assertIn("有 3 条", self.run_script("session-start-context.py", event={"session_id": "unknown"}))
 
     def test_preview_retention_opt_out_and_no_overflow_archive(self):
