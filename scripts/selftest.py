@@ -1925,6 +1925,40 @@ class SaveModeTests(unittest.TestCase):
                          (HERE / "session-start-pointer.py").read_bytes())
         self.assertTrue(list((target.parent / "save-mode-install-backups").glob("save-mode-skill-*.tar.gz")))
 
+    def test_windows_subprocess_encoding_static(self):
+        import ast
+        for script in sorted(HERE.glob("*.py")):
+            if script.name == "selftest.py":
+                continue
+            tree = ast.parse(script.read_text(encoding="utf-8"))
+            # 文件替换不得在打开句柄的 with 块内执行
+            for node in ast.walk(tree):
+                if isinstance(node, ast.With):
+                    calls = [c for c in ast.walk(node)
+                             if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                             and c.func.attr in {"replace", "rename"} and isinstance(c.func.value, ast.Name)
+                             and c.func.value.id == "os"]
+                    self.assertEqual(calls, [], f"{script.name} 在 with 块内调用 os.replace/rename")
+            # 文本子进程必须显式声明 UTF-8，避免 Windows 本地 cp1252 解码中文失败
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "run":
+                    kws = {k.arg: k.value for k in node.keywords if k.arg}
+                    if any(isinstance(k, ast.Constant) and k.value is True for k in (kws.get("text"), kws.get("universal_newlines"))):
+                        self.assertIn("encoding", kws, f"{script.name}:{node.lineno} subprocess.run(text=True) 缺少 encoding")
+
+    def test_handoff_signature_windows_compatibility(self):
+        import importlib.util
+        import types
+        spec = importlib.util.spec_from_file_location("handoff_store_test", HERE / "handoff-store.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        base = types.SimpleNamespace(st_dev=1, st_ino=100, st_ctime_ns=5, st_mtime_ns=1000, st_size=42)
+        win_other_ino = types.SimpleNamespace(st_dev=1, st_ino=999, st_ctime_ns=9, st_mtime_ns=1000, st_size=42)
+        self.assertTrue(mod.same_file(base, win_other_ino, nt=True))
+        self.assertFalse(mod.same_file(base, win_other_ino, nt=False))
+        win_new_mtime = types.SimpleNamespace(st_dev=1, st_ino=999, st_ctime_ns=9, st_mtime_ns=1001, st_size=42)
+        self.assertFalse(mod.same_file(base, win_new_mtime, nt=True))
+
     def test_atomic_replace_happens_after_closing_file_handle(self):
         import ast
         tree = ast.parse((HERE / "save_mode_state.py").read_text(encoding="utf-8"))

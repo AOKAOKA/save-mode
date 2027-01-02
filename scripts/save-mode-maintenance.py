@@ -123,7 +123,8 @@ def snapshot_transcripts(ws: Path, snapshot_dir: Path, *, dry_run: bool) -> tupl
 
 def run(cmd: list[str], timeout: int = 180) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except subprocess.TimeoutExpired:
         label = next((str(item) for item in cmd if str(item).endswith(".py")), cmd[-1])

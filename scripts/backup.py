@@ -408,7 +408,8 @@ python3 -I restore.py --source <解压目录> --workspace /path/to/new-workspace
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: int = 1800) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=cwd, input=input_text, text=True, capture_output=True, timeout=timeout)
+    return subprocess.run(cmd, cwd=cwd, input=input_text, text=True,
+                               encoding="utf-8", errors="replace", capture_output=True, timeout=timeout)
 
 
 def main() -> int:

@@ -43,6 +43,14 @@ def revision(info, data):
     return f"{digest(data)}-{digest(repr(signature(info)).encode())[:24]}"
 
 
+def same_file(before, after, nt=None):
+    # Windows fstat vs path stat/lstat may report different st_ino for the same open file.
+    is_nt = (os.name == "nt") if nt is None else nt
+    if is_nt:
+        return before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
+    return signature(before) == signature(after)
+
+
 def snapshot(path):
     try:
         fd = os.open(path, os.O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
@@ -54,7 +62,8 @@ def snapshot(path):
             raise ValueError(f"expected a regular file of at most {READ_LIMIT} bytes: {path}")
         data = stream.read(READ_LIMIT + 1)
         try:
-            unchanged = signature(path.lstat()) == signature(info)
+            current = path.stat() if os.name == "nt" else path.lstat()
+            unchanged = same_file(info, current)
         except FileNotFoundError:
             unchanged = False
         if not unchanged or len(data) != info.st_size:
