@@ -1,10 +1,8 @@
 @echo off
-rem Delayed expansion gives real exit code; plain `exit` terminates cmd.exe without batch-stack unwind
-rem (avoids reopening this .cmd after uninstall deletes the skill directory).
-setlocal EnableDelayedExpansion
+rem `exit` without /b exits the cmd.exe process directly using the current ERRORLEVEL.
+rem Keeping it on the same line avoids re-reading this .cmd after uninstall deletes the directory.
 where python >nul 2>nul
-if errorlevel 1 (
-  py -3 "%~dp0save-mode" %* & exit !errorlevel!
-) else (
-  python "%~dp0save-mode" %* & exit !errorlevel!
-)
+if errorlevel 1 goto :USE_PY
+python "%~dp0save-mode" %* & exit
+:USE_PY
+py -3 "%~dp0save-mode" %* & exit
