@@ -90,6 +90,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$skill\scripts\save-mode.cmd" --workspace $workspace hooks rollback --yes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace memory --name bad!!name --description x --body y
+          if ($LASTEXITCODE -eq 0) { exit 1 }
           & "$skill\scripts\save-mode.cmd" --workspace $workspace uninstall --yes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path $skill) { exit 1 }
