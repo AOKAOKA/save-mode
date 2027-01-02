@@ -81,12 +81,12 @@ def main() -> int:
         index = raw_index.resolve()
     else:
         index = memory_dir / (INDEX_NAME if target == "hot" else COLD_INDEX_NAME)
-    creating = not index.is_file()
-    if creating and args.index:
-        print(f"memory-index-sync: index not found: {index}", file=sys.stderr)
-        return 1
-
-    with nullcontext() if args.dry_run else lock(index.parent / ".memory-index.lock"):
+    with nullcontext() if args.dry_run else lock(index.parent / ".memory-index.lock", timeout=15):
+        # Must check existence INSIDE the lock: another concurrent process may have just created it.
+        creating = not index.is_file()
+        if creating and args.index:
+            print(f"memory-index-sync: index not found: {index}", file=sys.stderr)
+            return 1
         if creating:
             index_text = "" if args.dry_run else (COLD_HEADER if target == "cold" else HOT_HEADER)
         else:

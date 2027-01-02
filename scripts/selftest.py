@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -80,6 +81,14 @@ class SaveModeTests(unittest.TestCase):
                               cwd=self.workspace, env=self.env)
         self.assertEqual(proc.returncode, status, (proc.stderr or "") + (proc.stdout or ""))
         return proc.stdout
+
+    def run_parallel(self, argvs, timeout=120):
+        """Run real concurrent OS subprocesses (separate Python interpreters) simultaneously."""
+        def run_one(a):
+            return subprocess.run(argv(*a), input="", text=True, encoding="utf-8", errors="replace",
+                                  capture_output=True, timeout=timeout, cwd=self.workspace, env=self.env)
+        with ThreadPoolExecutor(max_workers=len(argvs)) as pool:
+            return list(pool.map(run_one, argvs))
 
     def store(self, *args, status=0):
         return self.run_script("handoff-store.py", *args, status=status)
@@ -330,6 +339,21 @@ class SaveModeTests(unittest.TestCase):
         self.assertNotIn("项目四", out)
         self.assertNotIn("不注入这里", out)
         self.assertIn(str(self.handoff), out)
+
+    def test_pointer_json_context_for_bridges(self):
+        self.handoff.write_text(
+            "# Handoff\n\n## 当前焦点（最多 3 条）\n\n- **DSH 焦点**：已接通\n\n## 待办\n",
+            encoding="utf-8",
+        )
+        raw = self.run_script("session-start-pointer.py", "--json-context",
+                              event={"source": "startup", "session_id": "json-ctx-1"})
+        parsed = json.loads(raw)
+        hso = parsed["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "SessionStart")
+        self.assertIn("当前焦点", hso["additionalContext"])
+        self.assertIn("DSH 焦点", hso["additionalContext"])
+        self.assertNotIn("additionalContext", self.run_script(
+            "session-start-pointer.py", event={"source": "startup", "session_id": "json-ctx-2"}))
 
     def test_pointer_backup_reminder_when_stale(self):
         backups = self.workspace / "backups"
@@ -1532,6 +1556,76 @@ class SaveModeTests(unittest.TestCase):
                         "--body", "空目录中的第一条长期事实。")
         self.assertTrue((mem / "MEMORY.md").is_file())
         self.assertIn("first-fact.md", (mem / "MEMORY.md").read_text(encoding="utf-8"))
+
+    def test_concurrent_memory_writes_first_index_no_lost_entries(self):
+        mem = self.workspace / "parallel memory"
+        argvs = [("memory-write.py", "--workspace", str(self.workspace), "--memory-dir", str(mem),
+                  "--name", f"par-{i:02d}", "--description", f"并行描述{i:02d}", "--body", f"并行正文{i:02d}")
+                 for i in range(16)]
+        procs = self.run_parallel(argvs)
+        for i, p in enumerate(procs):
+            self.assertEqual(p.returncode, 0, f"进程 {i} 失败: {p.stderr} {p.stdout}")
+        for i in range(16):
+            text = (mem / f"par-{i:02d}.md").read_text(encoding="utf-8")
+            self.assertIn(f"并行正文{i:02d}", text)
+            self.assertIn(f"并行描述{i:02d}", text)
+        index_text = (mem / "MEMORY.md").read_text(encoding="utf-8")
+        links = re.findall(r"\]\((par-\d+\.md)\)", index_text)
+        self.assertEqual(sorted(links), sorted(f"par-{i:02d}.md" for i in range(16)), index_text)
+        report = json.loads(self.run_script("memory-lint.py", "--memory-dir", str(mem), "--json"))
+        self.assertEqual(report["errors"], [], report)
+        self.assertEqual(list(mem.glob(".save-mode-*")), [])
+
+    def test_concurrent_memory_writes_same_slug_locked_and_consistent(self):
+        mem = self.workspace / "memory-same"
+        mem.mkdir()
+        no_force = [("memory-write.py", "--workspace", str(self.workspace), "--memory-dir", str(mem),
+                     "--name", "same-slot", "--description", f"原始描述{i}", "--body", f"原始正文{i}")
+                    for i in range(8)]
+        procs = self.run_parallel(no_force)
+        self.assertEqual(sum(1 for p in procs if p.returncode == 0), 1, [(p.returncode, p.stderr) for p in procs])
+        self.assertEqual(sum(1 for p in procs if p.returncode == 1 and "未覆盖" in p.stderr), 7)
+
+        forced = [("memory-write.py", "--workspace", str(self.workspace), "--memory-dir", str(mem),
+                   "--name", "same-slot", "--force", "--description", f"描述版本{i}", "--body", f"正文版本{i}")
+                  for i in range(12)]
+        fprocs = self.run_parallel(forced)
+        for p in fprocs:
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        body_text = (mem / "same-slot.md").read_text(encoding="utf-8")
+        body_idx = re.findall(r"正文版本(\d+)", body_text)
+        desc_idx = re.findall(r"描述版本(\d+)", body_text)
+        self.assertEqual(len(body_idx), 1, body_text)
+        self.assertEqual(body_idx, desc_idx, body_text)
+        index_text = (mem / "MEMORY.md").read_text(encoding="utf-8")
+        self.assertEqual(index_text.count("(same-slot.md)"), 1, index_text)
+        self.assertIn(f"](same-slot.md) — 描述版本{body_idx[0]}", index_text, index_text)
+
+    def test_concurrent_checkpoints_all_commit_via_revision_merge(self):
+        self.handoff.write_text(
+            "# Handoff\n最后更新：2027-01-01 00:00\n\n## 当前焦点\n\n- 初始\n\n"
+            "## 最近存档\n\n- 2027-01-01 00:00 基线条目\n",
+            encoding="utf-8",
+        )
+        backups_dir = self.state / "handoff-store" / "HANDOFF.md"
+        before = set(backups_dir.glob("*.md")) if backups_dir.is_dir() else set()
+        argvs = [("save-mode-checkpoint.py", "--workspace", str(self.workspace),
+                  "--summary", f"并发摘要-{i:02d}") for i in range(12)]
+        procs = self.run_parallel(argvs)
+        for i, p in enumerate(procs):
+            self.assertEqual(p.returncode, 0, f"第 {i} 个并发存档失败: {p.stderr} {p.stdout}")
+        after = set(backups_dir.glob("*.md"))
+        # 12 次成功提交各自备份了一个互不相同的上一版本 -> 12 个全新备份文件，证明 12 次线性提交无丢写
+        self.assertEqual(len(after - before), 12, f"预期 12 个新备份，实际 {len(after - before)}")
+        raw = self.run_script("handoff-store.py", "--workspace", str(self.workspace), "read")
+        _, _, content = raw.partition("\n")
+        self.assertIn("## 当前焦点", content)
+        self.assertIn("- 初始", content)
+        recent_section = content.split("## 最近存档", 1)[1].split("## ", 1)[0]
+        entries = [l for l in recent_section.splitlines() if l.startswith("- ")]
+        self.assertLessEqual(len(entries), 5)
+        self.assertTrue(any("并发摘要-" in l for l in entries), entries)
+        self.assertFalse(list(self.state.glob("checkpoint-draft*")))
 
     def test_aws_secret_is_rejected_and_redacted(self):
         mem = self.workspace / "memory"

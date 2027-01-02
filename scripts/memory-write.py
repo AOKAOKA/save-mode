@@ -18,6 +18,7 @@ from save_mode_stdio import ensure_utf8_stdio
 ensure_utf8_stdio()
 from save_mode_memory import default_memory_dir
 from save_mode_redact import REDACTIONS
+from save_mode_state import lock, replace_bytes
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
 
@@ -73,9 +74,6 @@ def main() -> int:
     if target.is_symlink():
         print(f"拒绝覆盖符号链接记忆文件：{target}", file=sys.stderr)
         return 1
-    if target.exists() and not args.force:
-        print(f"记忆已存在，未覆盖：{target}", file=sys.stderr)
-        return 1
     now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
     pinned = "true" if args.pin else "false"
     text = (
@@ -86,21 +84,32 @@ def main() -> int:
         print(json.dumps({"result": "dry-run", "path": str(target), "bytes": len(text.encode("utf-8"))}, ensure_ascii=False))
         return 0
     memory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    existed = target.exists()
-    previous = target.read_bytes() if existed else None
-    target.write_text(text, encoding="utf-8")
-    os.chmod(target, 0o600)
-    sync = subprocess.run([sys.executable, "-I", str(HERE / "memory-index-sync.py"),
-                           "--workspace", str(workspace), "--memory-dir", str(memory)],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if sync.returncode != 0:
-        if existed:
-            target.write_bytes(previous)
-            os.chmod(target, 0o600)
-        else:
-            target.unlink(missing_ok=True)
-        print(f"记忆写入失败，已回滚：{sync.stderr or sync.stdout}", file=sys.stderr)
-        return 1
+    # Outer per-directory write lock: serializes target write + index sync + rollback so two
+    # concurrent sessions never clobber each other's rollback or read a half-written file.
+    # Lock order is always .memory-write.lock -> .memory-index.lock (never reversed), so no deadlock.
+    with lock(memory / ".memory-write.lock", timeout=20):
+        if target.is_symlink():
+            print(f"拒绝覆盖符号链接记忆文件：{target}", file=sys.stderr)
+            return 1
+        if target.exists() and not args.force:
+            print(f"记忆已存在，未覆盖：{target}", file=sys.stderr)
+            return 1
+        existed = target.exists()
+        previous = target.read_bytes() if existed else None
+        replace_bytes(target, text.encode("utf-8"))
+        os.chmod(target, 0o600)
+        sync = subprocess.run([sys.executable, "-I", str(HERE / "memory-index-sync.py"),
+                               "--workspace", str(workspace), "--memory-dir", str(memory),
+                               "--refresh", "--only", target.name],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if sync.returncode != 0:
+            if existed and previous is not None:
+                replace_bytes(target, previous)
+                os.chmod(target, 0o600)
+            else:
+                target.unlink(missing_ok=True)
+            print(f"记忆写入失败，已回滚：{sync.stderr or sync.stdout}", file=sys.stderr)
+            return 1
     print(json.dumps({"result": "saved", "path": str(target), "index_sync": sync.stdout.strip()}, ensure_ascii=False))
     return 0
 

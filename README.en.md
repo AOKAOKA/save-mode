@@ -62,6 +62,7 @@ Notes:
 - **Update only the real target**: run `install.py --target <real-skill-dir> --force` against the body directory, never against the junction/symlink path. Likewise never pass a link path to `uninstall.py`.
 - **Remove links safely**: on Windows remove a junction with `cmd /c rmdir "<link>"` (removes only the link, never `Remove-Item -Recurse` on Windows PowerShell 5.1); on POSIX use `unlink <link>`.
 - **Avoid overwriting Windows DSH hook settings**: `hooks upgrade` writes POSIX-style commands (`python3` with `$CLAUDE_PROJECT_DIR`) into `.claude/settings*.json`. Do not point it at a Windows `hooks/settings.windows.json` used by DSH's hook bridge unless you have adapted the commands.
+- **Optional SessionStart focus in DSH**: DSH's `hooks-claude-code` bridge only injects JSON `hookSpecificOutput.additionalContext` (plain-text stdout is ignored). Pass `--json-context` to `session-start-pointer.py` in the SessionStart command inside your DSH settings JSON and restart DSH afterwards (the bridge reads `configPath` once at startup). Claude Code works with the default plain-text output without this flag.
 
 Already using an older Save Mode setup? After installing the skill, upgrade workspace hooks directly (dry-run by default, lossless rollback available); see [docs/migration.md](docs/migration.md) (Chinese):
 

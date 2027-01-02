@@ -157,6 +157,7 @@ python3 <skill-root>/scripts/save-mode --workspace <workspace> hooks rollback --
 - **桌面 GUI 原生 `skill` 工具找不到技能时**：优先把技能本体链接（或安装）到 `<workspace>/.agents/skills/save-mode`（或 `.dsh/skills/save-mode`），开新会话验证。实测 DSH 0.4.0 Windows 桌面 GUI 只改全局 `cordis.patch.yml` 的 `customSkillDirs` 仍可能报 `skill "save-mode" is unknown`，而项目 `.agents/skills/save-mode` 入口能立即被识别（Junction/软链接可用，创建方法与卸载注意见 `README.md` 的 DeepSeek Harness 小节）。
 - **不要对链接路径跑安装/卸载**：`<skill-root>` 若经由 Junction/软链接进入（路径里含 `.agents/skills`），先解析到本体真实目录，再对本体的真实路径执行 `install.py --target` 或 `uninstall`；移除链接本身用 `cmd /c rmdir`（Windows Junction）或 `unlink`（POSIX），不用 `Remove-Item -Recurse` 删 Windows Junction。
 - **钩子非必需**：DSH 下直接用 CLI 完成读档、记忆、备份即可；`hooks upgrade` 默认写的是 POSIX 命令到 `.claude/settings*.json`，不要直接覆盖 Windows DSH 自有的 `hooks/settings.windows.json`。
+- **DSH 上要 SessionStart 自动焦点**：DSH 的 `hooks-claude-code` 桥接只注入 JSON `hookSpecificOutput.additionalContext`（纯文本 stdout 会丢弃），给 `session-start-pointer.py` 的钩子命令加 `--json-context` 并重启 DSH 生效；Claude Code 不需要加。
 
 ## 安全卸载
 

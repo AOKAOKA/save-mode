@@ -98,6 +98,8 @@ def main():
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--handoff", type=Path)
     parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--json-context", action="store_true",
+                        help="输出 Claude Code JSON hookSpecificOutput.additionalContext（供 DSH 等只解析 JSON 的钩子桥接使用；默认纯文本不变）")
     args = parser.parse_args()
     try:
         event = json.load(sys.stdin)
@@ -106,16 +108,27 @@ def main():
         state_dir = args.state_dir or workspace / "assistant" / ".hooks"
         if handoff.is_file() and should_show(state_dir / "pointer-sessions.json", event.get("session_id"), event.get("source")):
             focus = focus_summary(handoff)
+            lines: list[str] = []
             if focus:
-                print("[Save Mode] 当前焦点：")
+                lines.append("[Save Mode] 当前焦点：")
                 for entry in focus:
-                    print(f"- {entry}")
-                print(f"完整交接条：{handoff}（续接时读取）")
+                    lines.append(f"- {entry}")
+                lines.append(f"完整交接条：{handoff}（续接时读取）")
             else:
-                print(f"[Save Mode] {handoff} — 续接时读取 / Read when resuming work.")
+                lines.append(f"[Save Mode] {handoff} — 续接时读取 / Read when resuming work.")
             reminder = backup_reminder(workspace)
             if reminder:
-                print(reminder)
+                lines.append(reminder)
+            text = "\n".join(lines)
+            if args.json_context:
+                print(json.dumps({
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart",
+                        "additionalContext": text,
+                    }
+                }, ensure_ascii=False))
+            else:
+                print(text)
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         pass
     return 0

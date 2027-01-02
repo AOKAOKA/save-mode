@@ -72,6 +72,13 @@ ln -s ~/.claude/skills/save-mode <项目路径>/.agents/skills/save-mode
 - **更新只对本体目录**：以后更新仍对本体真实路径跑 `install.py --target <本体目录> --force`（Junction 会自动看到新内容）。**不要把 Junction 路径传给 `install.py` 或 `uninstall.py`**。
 - **移除入口用安全命令**：Windows 删 Junction 用 `cmd /c rmdir "<项目>\.agents\skills\save-mode"`（只删链接不删本体；不要用旧版 PowerShell 的 `Remove-Item -Recurse` 删 Junction）；macOS/Linux 用 `unlink <链接路径>`。然后再按需对本体跑 `uninstall`。
 - **钩子非必需**：实测不装 DSH 钩子桥接也能完整读档、写记忆和备份。另外 `hooks upgrade` 生成的默认命令是 POSIX 风格（`python3` + `$CLAUDE_PROJECT_DIR`），面向 `.claude/settings*.json`，**不要直接 `--settings` 覆盖 Windows DSH 的 `hooks/settings.windows.json`**（那里通常用 `python.exe` / `python` 与 `${CLAUDE_PROJECT_DIR}`）。
+- **想让 DSH 开新会话也自动注入「当前焦点」**：DSH 的 `hooks-claude-code` 桥接只把 JSON `hookSpecificOutput.additionalContext` 注入模型上下文，纯文本 stdout 会被忽略（PreToolUse 退出码 2 拦截不受影响）。把 `session-start-pointer.py` 放到工作区 `hooks/` 后，在 DSH 的 `SessionStart` 钩子命令末尾加上 `--json-context` 即可，例如：
+
+  ```json
+  "command": "D:/Python/Python312/python.exe -X utf8 -I \"${CLAUDE_PROJECT_DIR}/hooks/session-start-pointer.py\" --json-context"
+  ```
+
+  注意桥接只在 DSH **启动加载配置时**读取一次 `configPath` 文件，修改后需**重启 DSH** 生效；Claude Code 不加这个参数保持默认纯文本即可（两种格式 Claude Code 都支持）。
 
 直接扔给 DSH 里的 AI 安装可用这段话：
 

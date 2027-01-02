@@ -1,8 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.7.4
 
-- 文档补充 DeepSeek Harness（DSH）安装与迁移实测说明（无运行代码变更）：DSH 0.4.0 Windows 桌面 GUI 实测验证项目级 `.agents/skills/save-mode`（Junction/软链接指向本体）可被原生 `skill` 工具加载并执行 `resume`，而仅改全局 `cordis.patch.yml` 的 `customSkillDirs` 在 GUI 中报 `unknown`；写明更新/卸载不要传链接路径、移除 Junction 的安全命令，以及不要把 POSIX 风格的 `hooks upgrade` 输出直接覆盖 Windows DSH 的 `hooks/settings.windows.json`。
+- 自检扩展至 85 项（新增 `--json-context` 用例与 3 组真实多进程并发用例；Linux 跳过 1 项 POSIX 权限用例、Windows 跳过 2 项 POSIX 用例），本地与 CI 全量运行。
+- 多会话并发竞态修复（全部在隔离临时工作区用真实多进程并发压测验证，自检新增 3 组并发用例）：
+  - `save-mode-checkpoint.py` 原先所有并发进程共用固定草稿文件 `checkpoint-draft.md`，互相覆盖或读到半截草稿；现改为每进程独立临时草稿（原子写入、`0600`、`finally` 清理），并对 `handoff-store` 的 revision 冲突（退出码 3）与锁忙（`Save Mode lock busy`）做有限次数指数退避重试（最多 12 次，每次重读最新 HANDOFF 后合并摘要再提交），多会话同时「存档」不再丢摘要或误报失败。
+  - `memory-write.py` 原先非原子写文件且无写锁，回滚可能覆盖并发写入；现增加记忆目录级写锁 `.memory-write.lock`（超时 20s，锁顺序固定为 `.memory-write.lock` → `.memory-index.lock`），配合原子 `replace_bytes` 写入与原子回滚，并把 `target.exists()` 检查放进锁内消除 TOCTOU（并发不带 `--force` 写同名记忆只有 1 个成功）。同步索引时传 `--refresh --only <当前文件名>`，使覆盖更新描述后索引行同步刷新且不触碰其他索引行。
+  - `memory-index-sync.py` 原先在锁外判断 `creating = not index.is_file()`，并发首次建索引时后进锁进程用表头覆盖前一进程已创建的索引导致丢条目；现把 `creating` 判断与读取移进 `.memory-index.lock`（超时 15s）内。
+- `session-start-pointer.py` 新增可选参数 `--json-context`：输出标准 `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":...}}` JSON。解决 DeepSeek Harness（DSH）的 `hooks-claude-code` 桥接只注入 JSON `additionalContext`、忽略纯文本 stdout 导致 SessionStart 焦点静默不注入的问题（默认纯文本输出完全不变，Claude Code 不受影响）。DSH 在 SessionStart 命令末尾加 `--json-context` 并重启 DSH 即可自动注入焦点。
+- 文档补充 DeepSeek Harness（DSH）安装与迁移实测说明：DSH 0.4.0 Windows 桌面 GUI 实测验证项目级 `.agents/skills/save-mode`（Junction/软链接指向本体）可被原生 `skill` 工具加载并执行 `resume`，而仅改全局 `cordis.patch.yml` 的 `customSkillDirs` 在 GUI 中报 `unknown`；写明更新/卸载不要传链接路径、移除 Junction 的安全命令，以及不要把 POSIX 风格的 `hooks upgrade` 输出直接覆盖 Windows DSH 的 `hooks/settings.windows.json`。
 
 ## 1.7.3
 
