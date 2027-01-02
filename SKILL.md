@@ -48,7 +48,7 @@ python3 <skill-root>/scripts/save-mode --workspace <workspace> memory \
 用户说「更新技能」「更新存档模式」「拉最新仓库帮我升级」时，按以下顺序执行；**严禁直接用 `cp` 覆盖已安装技能目录**（否则 `INSTALL-MANIFEST.json` 哈希过期，体检报错且安全卸载被拒）：
 
 1. **确认新来源**：用户给的本地目录或刚 `git clone` 的临时目录，记为 `<new-source>`；确认其中有 `SKILL.md` 和 `VERSION`。
-2. **确认目标目录**：已安装技能目录 `<target>`（默认 `~/.claude/skills/save-mode`，目录名必须是 `save-mode`）。先用旧技能跑体检留档：
+2. **确认目标目录**：已安装技能目录 `<target>`（默认 `~/.claude/skills/save-mode`，目录名必须是 `save-mode`）。若技能是通过符号链接或 Windows Junction（例如 `<项目>/.agents/skills/save-mode`）引入的，**必须先把 `<target>` 解析为链接指向的本体真实目录**，不要对链接路径直接运行安装器。先用旧技能跑体检留档：
    `python3 -I <target>/scripts/doctor.py --workspace <工作区>`（工作区不存在时也可省略 `--workspace` 或传当前项目目录）。
 3. **更新技能本体**（从 `<new-source>` 调用脚本，不要从正在被覆盖的旧目录里运行；不要加 `--apply-workspace`）：
    ```bash
@@ -151,6 +151,12 @@ python3 <skill-root>/scripts/save-mode --workspace <workspace> hooks rollback --
 - 把 `<skill-root>/templates/START-HERE.md` 放进工作区或自定义规则；
 - 或把 `templates/AGENTS.md` 放进项目根目录；
 - 不能运行命令的客户端可按文本规则直接读写 Markdown。
+
+### DeepSeek Harness（DSH）客户端
+
+- **桌面 GUI 原生 `skill` 工具找不到技能时**：优先把技能本体链接（或安装）到 `<workspace>/.agents/skills/save-mode`（或 `.dsh/skills/save-mode`），开新会话验证。实测 DSH 0.4.0 Windows 桌面 GUI 只改全局 `cordis.patch.yml` 的 `customSkillDirs` 仍可能报 `skill "save-mode" is unknown`，而项目 `.agents/skills/save-mode` 入口能立即被识别（Junction/软链接可用，创建方法与卸载注意见 `README.md` 的 DeepSeek Harness 小节）。
+- **不要对链接路径跑安装/卸载**：`<skill-root>` 若经由 Junction/软链接进入（路径里含 `.agents/skills`），先解析到本体真实目录，再对本体的真实路径执行 `install.py --target` 或 `uninstall`；移除链接本身用 `cmd /c rmdir`（Windows Junction）或 `unlink`（POSIX），不用 `Remove-Item -Recurse` 删 Windows Junction。
+- **钩子非必需**：DSH 下直接用 CLI 完成读档、记忆、备份即可；`hooks upgrade` 默认写的是 POSIX 命令到 `.claude/settings*.json`，不要直接覆盖 Windows DSH 自有的 `hooks/settings.windows.json`。
 
 ## 安全卸载
 

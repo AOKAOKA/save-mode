@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 文档补充 DeepSeek Harness（DSH）安装与迁移实测说明（无运行代码变更）：DSH 0.4.0 Windows 桌面 GUI 实测验证项目级 `.agents/skills/save-mode`（Junction/软链接指向本体）可被原生 `skill` 工具加载并执行 `resume`，而仅改全局 `cordis.patch.yml` 的 `customSkillDirs` 在 GUI 中报 `unknown`；写明更新/卸载不要传链接路径、移除 Junction 的安全命令，以及不要把 POSIX 风格的 `hooks upgrade` 输出直接覆盖 Windows DSH 的 `hooks/settings.windows.json`。
+
 ## 1.7.3
 
 - Windows 真机自检修复：跨平台锁在 Windows 下不再写入被锁的第 0 字节（`os.write` 会触发 `PermissionError` 导致锁失效），改用纯 `lseek(0)` + `msvcrt.locking` 并加 `O_BINARY`。

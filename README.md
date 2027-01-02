@@ -39,6 +39,44 @@ python scripts\install.py --source . --target "$env:USERPROFILE\.claude\skills\s
 
 其他支持 Agent Skills 的客户端按相同目录结构安装；不支持技能的客户端仍可直接运行 `scripts/` 下的脚本。
 
+### DeepSeek Harness（DSH）桌面版 / CLI
+
+已在 DSH `0.4.0-rc.1` Windows 桌面 GUI 真机实测通过（原生 `skill` 工具加载 `save-mode` 并执行 `resume` 成功）。
+
+**推荐做法：本体装一次，项目目录挂入口，不改全局 `cordis.patch.yml`。**
+DSH 桌面 GUI 默认扫描项目内的 `.agents/skills` 与 `.dsh/skills`。实测只改 `desktop/cordis.patch.yml` 的 `skill-filesystem.customSkillDirs` 对无头 CLI 有效，但桌面 GUI 的原生 `skill` 工具仍报 `skill "save-mode" is unknown`；把入口放进项目 `.agents/skills/save-mode` 后立即可用。
+
+Windows（在 PowerShell 中执行；Junction 不需要管理员权限）：
+
+```powershell
+# 1. 本体安装到稳定目录（含 INSTALL-MANIFEST.json，供更新与安全卸载）
+python scripts\install.py --source . --target "$env:USERPROFILE\.claude\skills\save-mode"
+
+# 2. 在你的项目根目录创建入口（指向本体真实目录）
+$ws = "D:\path\to\your-workspace"   # 改成你的项目路径
+New-Item -ItemType Directory -Force "$ws\.agents\skills" | Out-Null
+New-Item -ItemType Junction -Path "$ws\.agents\skills\save-mode" -Target "$env:USERPROFILE\.claude\skills\save-mode"
+```
+
+macOS / Linux 用软链接代替 Junction：
+
+```bash
+mkdir -p <项目路径>/.agents/skills
+ln -s ~/.claude/skills/save-mode <项目路径>/.agents/skills/save-mode
+```
+
+也可以不用链接，直接把技能装进项目目录（例如 `python scripts\install.py --source . --target "<项目>\.agents\skills\save-mode"`），每个项目各存一份。
+
+使用注意：
+- **开新会话测试**：在 DSH 中新建会话，让 AI「用 skill 工具加载 save-mode，然后读档」。它会返回技能说明并运行 `scripts/save-mode` CLI（读档、记忆、备份都不依赖钩子）。
+- **更新只对本体目录**：以后更新仍对本体真实路径跑 `install.py --target <本体目录> --force`（Junction 会自动看到新内容）。**不要把 Junction 路径传给 `install.py` 或 `uninstall.py`**。
+- **移除入口用安全命令**：Windows 删 Junction 用 `cmd /c rmdir "<项目>\.agents\skills\save-mode"`（只删链接不删本体；不要用旧版 PowerShell 的 `Remove-Item -Recurse` 删 Junction）；macOS/Linux 用 `unlink <链接路径>`。然后再按需对本体跑 `uninstall`。
+- **钩子非必需**：实测不装 DSH 钩子桥接也能完整读档、写记忆和备份。另外 `hooks upgrade` 生成的默认命令是 POSIX 风格（`python3` + `$CLAUDE_PROJECT_DIR`），面向 `.claude/settings*.json`，**不要直接 `--settings` 覆盖 Windows DSH 的 `hooks/settings.windows.json`**（那里通常用 `python.exe` / `python` 与 `${CLAUDE_PROJECT_DIR}`）。
+
+直接扔给 DSH 里的 AI 安装可用这段话：
+
+> 请把 Save Mode 仓库（或本地仓库目录 `<repo>`）安装为 DSH 技能：先用 `<repo>/scripts/install.py` 把技能本体装到 `%USERPROFILE%\.claude\skills\save-mode`（若已存在则先预览再 `--force` 更新），然后在当前项目创建目录联接 `<项目>\.agents\skills\save-mode` 指向该本体目录，不要修改全局 `cordis.patch.yml`，也不要覆盖 `hooks/settings.windows.json`。装好后运行 `doctor` 验证并告诉我开新会话测试。
+
 已经在用旧存档模式？装上技能后直接一条命令升级，详见 [docs/migration.md](docs/migration.md)：
 
 ```bash

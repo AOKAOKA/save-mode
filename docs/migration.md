@@ -63,3 +63,11 @@ python3 -I $SKILL/scripts/install.py --source $SKILL --target <已安装技能�
 - 不要同时手工保留旧的全文注入和新焦点注入。
 - 不要把技能目录放进工作区 `assistant/` 或 `hooks/`。
 - 不要删除旧 `HANDOFF-archive.md`、记忆归档或历史备份。
+
+## 旧存档模式跑在 DeepSeek Harness（DSH）里
+
+如果你的旧存档模式在 DSH 工作区里跑（例如钩子目录是 `hooks/`、配置是 `hooks/settings.windows.json`，由 DSH 的 `hooks-claude-code` 桥接加载）：
+
+- **最省事的迁移方式**：装上技能本体，并在项目下建 `<项目>/.agents/skills/save-mode` 入口（Junction/软链接指向本体真实目录）即可。之后的读档、自动记忆、整理、加密备份都走技能 CLI，**不依赖钩子**，原有 `hooks/` 和 `settings.windows.json` 完全不用动。
+- **更新钩子脚本但要保留 `settings.windows.json`**：`hooks upgrade` 默认只管理 `.claude/settings.local.json` / `.claude/settings.json`，且生成的规范命令是 POSIX 写法（`python3` + `$CLAUDE_PROJECT_DIR`），与 Windows PowerShell / `pwsh` 下的 `python.exe` + `${CLAUDE_PROJECT_DIR}` 不同。所以在 DSH 工作区**不要直接用 `hooks upgrade` 覆盖 `settings.windows.json`**；保留原配置文件，手动核对替换 `hooks/` 下同名运行时脚本即可。
+- 详见 `README.md` 的「DeepSeek Harness（DSH）桌面版 / CLI」小节。

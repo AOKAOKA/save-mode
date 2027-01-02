@@ -38,6 +38,31 @@ Then use:
 
 Other Agent Skills clients can install the same directory layout. Clients without skill support can still run the scripts under `scripts/` directly.
 
+### DeepSeek Harness (DSH) desktop / CLI
+
+Verified on Windows with DSH `0.4.0-rc.1` desktop GUI: the native `skill` tool loads `save-mode` and `resume` succeeds without any hooks.
+
+**Recommended layout: install once to a stable real directory, then expose a project link — no global `cordis.patch.yml` edit needed.**
+
+DSH desktop scans `<project>/.agents/skills` and `<project>/.dsh/skills` by default. On our test machine, adding `customSkillDirs` under `skill-filesystem` in `desktop/cordis.patch.yml` worked for headless CLI runs, but the desktop GUI's `skill` tool still reported `skill "save-mode" is unknown`. A project entry at `<project>/.agents/skills/save-mode` was picked up immediately.
+
+Windows PowerShell (directory junctions do not require admin rights):
+
+```powershell
+python scripts\install.py --source . --target "$env:USERPROFILE\.claude\skills\save-mode"
+$ws = "D:\path\to\your-workspace"
+New-Item -ItemType Directory -Force "$ws\.agents\skills" | Out-Null
+New-Item -ItemType Junction -Path "$ws\.agents\skills\save-mode" -Target "$env:USERPROFILE\.claude\skills\save-mode"
+```
+
+macOS / Linux: use a symlink (`ln -s ~/.claude/skills/save-mode <project>/.agents/skills/save-mode`) or install the skill straight into `<project>/.agents/skills/save-mode`.
+
+Notes:
+- **Test in a new chat**: ask DSH to load `save-mode` via the `skill` tool and run resume. Reading/writing memory, handoff, and encrypted backups all work through the CLI without hooks.
+- **Update only the real target**: run `install.py --target <real-skill-dir> --force` against the body directory, never against the junction/symlink path. Likewise never pass a link path to `uninstall.py`.
+- **Remove links safely**: on Windows remove a junction with `cmd /c rmdir "<link>"` (removes only the link, never `Remove-Item -Recurse` on Windows PowerShell 5.1); on POSIX use `unlink <link>`.
+- **Avoid overwriting Windows DSH hook settings**: `hooks upgrade` writes POSIX-style commands (`python3` with `$CLAUDE_PROJECT_DIR`) into `.claude/settings*.json`. Do not point it at a Windows `hooks/settings.windows.json` used by DSH's hook bridge unless you have adapted the commands.
+
 Already using an older Save Mode setup? After installing the skill, upgrade workspace hooks directly (dry-run by default, lossless rollback available); see [docs/migration.md](docs/migration.md) (Chinese):
 
 ```bash
