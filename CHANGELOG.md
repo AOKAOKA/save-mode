@@ -9,7 +9,7 @@
 - 备份内新增 `skill-bundle/` 精简技能副本（快速/全量均带）；`restore.py` 默认恢复到 `<workspace>/save-mode-skill/`（支持 `--skill-dir`），新电脑不预先装技能也能立即用包内 CLI 续接。
 - 备份包内 `START-HERE.md` 与 `RESTORE.md` 新增“恢复后如何继续使用存档模式”，写明技能续接、纯工作区钩子、纯聊天无命令三种方式。
 - `SKILL.md` 与中英 README 新增「更新现有安装（给 AI 的固定流程）」：明确必须走 `install.py --force`（禁止手动 `cp` 导致清单失效），不覆盖用户 `CLAUDE.md`/记忆，并提供可直接发给 AI 的更新话术。
-- CI 实测修复：跨平台锁目录在 `umask 0022` 下中间层目录变为 `0755` 的问题（改为逐级 `0700` 创建）；Windows 原生 `python -I` 忽略 `PYTHONIOENCODING` 导致中文输出 `cp1252` 崩溃的问题（各脚本显式 `reconfigure` UTF-8）；`replace_bytes` 在文件句柄未关闭时 `os.replace` 导致 Windows `WinError 32` 的问题（先关闭句柄再原子替换，并加 AST 静态检查防回归）；Windows 下执行 `uninstall --yes` 删除自身 `.cmd` 所在目录导致 cmd.exe 回读失败的问题（先复制到 `%TEMP%` 副本再运行）。
+- CI 实测修复：跨平台锁目录在 `umask 0022` 下中间层目录变为 `0755` 的问题（改为逐级 `0700` 创建）；Windows 原生 `python -I` 忽略 `PYTHONIOENCODING` 导致中文输出 `cp1252` 崩溃的问题（各脚本显式 `reconfigure` UTF-8）；`replace_bytes` 在文件句柄未关闭时 `os.replace` 导致 Windows `WinError 32` 的问题（先关闭句柄再原子替换，并加 AST 静态检查防回归）；Windows 下执行 `uninstall --yes` 删除自身 `.cmd` 所在目录导致 cmd.exe 回读失败的问题（`python ... %* & exit` 同行退出进程并继承 `ERRORLEVEL`，不开延迟扩展以保留参数中的 `!`）。
 - Windows `fstat`/`lstat` inode 差异导致 HANDOFF 误判「读取期间被改动」的问题（Windows 下改用大小 + mtime_ns 判断）；`backup.py` 与维护脚本子进程显式指定 UTF-8 解码；增加跨平台 AST 静态检查。
 - 并入 `priv-guard.py` 可选回归测试；自检扩展到 79 项（无 `priv-guard` 环境 1 项跳过；自检默认以 `umask 0022` 运行）。
 
