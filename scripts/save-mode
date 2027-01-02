@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Save Mode 无钩子 CLI：resume/save/memory/review/doctor/maintain/backup/restore/hooks/uninstall。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def run(script: str, args: list[str], *, input_text: str | None = None) -> int:
+    proc = subprocess.run([sys.executable, "-I", str(HERE / script), *args],
+                          input=input_text, text=True, encoding="utf-8", errors="replace")
+    return proc.returncode
+
+
+def focus(workspace: Path) -> str:
+    path = workspace / "assistant" / "HANDOFF.md"
+    if not path.is_file():
+        return f"HANDOFF 不存在：{path}"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip().startswith("## 当前焦点")), None)
+    if start is None:
+        return "\n".join(lines[:40])
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    return "\n".join(lines[start:end]).strip()
+
+
+def main() -> int:
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, default=Path.cwd())
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("resume")
+    save = sub.add_parser("save")
+    save.add_argument("summary")
+    memory = sub.add_parser("memory")
+    memory.add_argument("--name", required=True)
+    memory.add_argument("--description", required=True)
+    memory.add_argument("--type", choices=("user", "feedback", "project", "reference"), default="project")
+    memory.add_argument("--body")
+    memory.add_argument("--body-file", type=Path)
+    memory.add_argument("--pin", action="store_true")
+    sub.add_parser("review")
+    sub.add_parser("maintain")
+    sub.add_parser("doctor")
+    backup = sub.add_parser("backup")
+    backup.add_argument("--quick", action="store_true")
+    backup.add_argument("--keep", type=int, default=0)
+    backup.add_argument("--out", type=Path, help="压缩包输出目录")
+    backup.add_argument("--passphrase-dir", type=Path, help="口令文件目录")
+    restore = sub.add_parser("restore")
+    restore.add_argument("--source", type=Path, required=True)
+    uninstall = sub.add_parser("uninstall")
+    uninstall.add_argument("--yes", action="store_true")
+    uninstall.add_argument("--force", action="store_true")
+    uninstall.add_argument("--force-restore-workspace", action="store_true")
+    uninstall.add_argument("--remove-workspace-hooks", action="store_true")
+    uninstall.add_argument("--backup-dir", type=Path)
+    hooks = sub.add_parser("hooks", help="工作区钩子：status / upgrade / rollback（默认预览）")
+    hooks.add_argument("action", choices=("status", "upgrade", "rollback"), nargs="?", default="status")
+    hooks.add_argument("--yes", action="store_true")
+    hooks.add_argument("--force", action="store_true")
+    hooks.add_argument("--with-preview", action="store_true")
+    hooks.add_argument("--settings", type=Path)
+    hooks.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    workspace = args.workspace.resolve()
+    common = ["--workspace", str(workspace)]
+    if args.command == "resume":
+        print(focus(workspace))
+        return 0
+    if args.command == "save":
+        return run("save-mode-checkpoint.py", [*common, "--summary", args.summary])
+    if args.command == "memory":
+        return run("memory-write.py", [*common, "--name", args.name, "--description", args.description,
+                                        "--type", args.type, *(["--body", args.body] if args.body else []),
+                                        *(["--body-file", str(args.body_file)] if args.body_file else []),
+                                        *(["--pin"] if args.pin else [])])
+    if args.command == "review":
+        return run("memory-review.py", common)
+    if args.command == "maintain":
+        return run("save-mode-maintenance.py", [*common, "--archive"])
+    if args.command == "doctor":
+        return run("doctor.py", common)
+    if args.command == "backup":
+        return run("backup.py", [*common, *(["--quick"] if args.quick else []),
+                                  *(["--keep", str(args.keep)] if args.keep else []),
+                                  *(["--out", str(args.out.resolve())] if args.out else []),
+                                  *(["--passphrase-dir", str(args.passphrase_dir.resolve())] if args.passphrase_dir else [])])
+    if args.command == "restore":
+        return run("restore.py", ["--source", str(args.source.resolve()), "--workspace", str(workspace)])
+    if args.command == "hooks":
+        return run("workspace-hooks.py", [
+            args.action, *common,
+            *(["--yes"] if args.yes else []),
+            *(["--force"] if args.force else []),
+            *(["--with-preview"] if args.with_preview else []),
+            *(["--settings", str(args.settings.resolve())] if args.settings else []),
+            *(["--json"] if args.json else []),
+        ])
+    if args.command == "uninstall":
+        return run("uninstall.py", ["--target", str(HERE.parent), "--workspace", str(workspace),
+                                     *(["--yes"] if args.yes else []),
+                                     *(["--force"] if args.force else []),
+                                     *(["--force-restore-workspace"] if args.force_restore_workspace else []),
+                                     *(["--remove-workspace-hooks"] if args.remove_workspace_hooks else []),
+                                     *(["--backup-dir", str(args.backup_dir)] if args.backup_dir else [])])
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

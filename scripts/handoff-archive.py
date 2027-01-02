@@ -177,7 +177,8 @@ def _move_priority(lines: list[str], start: int, end: int, today: dt.date):
     age = (today - date).days if date else None
     if FINISHED_RE.search(title):
         tier = 0
-    elif age is not None and age >= 7:
+    # 主线条目（未标已终止）始终最后搬：日期再旧也是「活跃主线」，不能抢在无日期旧决定前面
+    elif section != MAINLINE_SECTION and age is not None and age >= 7:
         tier = 1
     elif section != MAINLINE_SECTION:
         tier = 2

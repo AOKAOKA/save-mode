@@ -1,38 +1,42 @@
-# 可选增强：版本化存档、按需读档与项目记忆
+# 可选增强：轻量焦点、自动备份与项目记忆
 
-最小版仍只靠规则和纯文本，不需要钩子。下面的增强适用于 Claude Code，使用 Python 3.10+ 标准库；文件锁要求 POSIX 环境（Linux、macOS、Android 或 WSL）。不需要联网或调用模型来运行脚本。
+最小版仍只靠规则和纯文本，不需要钩子。下面的增强适用于 Claude Code，使用 Python 3.10+ 标准库；安装、卸载和状态写入使用跨平台文件锁（Linux、macOS、Android 与 Windows）。不需要联网或调用模型来运行脚本。
 
 ## 接入
 
-1. 先按[基础指南](guide.md)安装模板。把仓库的 `hooks/` **整个目录**复制到工作区，辅助模块也要一起复制。
-2. 将[钩子示例](../hooks/settings.example.json)合并到工作区的 `.claude/settings.local.json` 或 `.claude/settings.json`，保留现有设置。首次使用也可直接复制示例。用单行路径时，**手动移除 `SessionStart` 中旧的全文注入命令**（例如旧版配置的 `handoff-inject.py` 或 `memory-index-sync.py` 命令项）——不要同时配置两种开场。若你曾自行添加过 `PostToolUse` 交接条审计类钩子，也不要和新的存档入口混用。
-3. 在工作区开新会话：开场应只出现一行交接条路径。闲聊不应被提醒；明确说「继续上次任务」，助手应在需要时读交接条。版本化存档的工作区规则可参考[模板](../templates/CLAUDE.md)。如果宿主禁用了项目钩子，继续按规则手动读档，并在终端使用存档命令即可。
+1. 先按[基础指南](guide.md)安装模板。把仓库的 `scripts/` **整个目录**复制到工作区 `hooks/`，辅助模块也要一起复制。
+2. 将[钩子示例](../scripts/settings.example.json)合并到工作区的 `.claude/settings.local.json` 或 `.claude/settings.json`，保留现有设置。首次使用也可直接复制示例。用单行路径时，**手动移除 `SessionStart` 中旧的全文注入命令**（例如旧版配置的 `handoff-inject.py` 或 `memory-index-sync.py` 命令项）——不要同时配置两种开场。若你曾自行添加过 `PostToolUse` 交接条审计类钩子，也不要和新的存档入口混用。
+3. 在工作区开新会话：开场应出现最多 3 条当前焦点和完整交接条路径。闲聊不应被提醒；明确说「继续上次任务」，助手应在需要时读交接条。工作区规则可参考[模板](../templates/CLAUDE.md)。如果宿主禁用了项目钩子，继续按规则手动读档，并运行 checkpoint 或直接编辑交接条。
 4. 仓库的忽略规则不随模板自动复制。若目标工作区也是 Git 仓库，请把 `assistant/.hooks/`、`.claude/settings.local.json`、`.memory-index.lock` 和 `.save-mode-*` 加入原有的忽略规则，不要提交收件箱、备份、私有记忆或草稿。
 
 从目标工作区执行下面的示例。其他工作目录可以对存档和检索命令显式指定 `--workspace`。
 
 ## 保存和恢复
 
-```sh
-python3 -I hooks/handoff-store.py read
-```
-
-第一行是包含 `revision` 的 JSON，后面是对应的 Markdown 正文。把正文复制到**独立草稿**后编辑，不要把第一行 JSON 写进草稿。每个写入者用不同的草稿；不要直接编辑共享交接条。用实际版本和草稿路径替换下面的占位符：
+推荐使用一键存档：
 
 ```sh
-python3 -I hooks/handoff-store.py save --expect '<revision>' --from '<draft-path>'
-python3 -I hooks/handoff-store.py history
-python3 -I hooks/handoff-store.py restore --expect '<current-revision>' --version '<backup-version>'
+python3 -I scripts/save-mode-checkpoint.py --summary "一句话结论和下一步"
 ```
 
-- `save` 在同一把锁内核对版本、备份旧档并原子替换；正文相同会返回 `unchanged`，不制造新版本。正文须是非空 UTF-8，最多 120 行 / 12,000 字节。
-- **退出码 3**表示冲突，当前文件和草稿都不会被覆盖。重读最新正文、合并双方改动，再用新版本保存；不要只换版本号盲重试。
-- `history` 返回备份版本与路径。恢复也要核对当前版本和备份哈希，并备份恢复前的文件。若当前文件编码损坏，`read` 返回 `unreadable` 和当前版本，仍能用这个版本恢复完好的备份。`save`／`restore` 命令自身不清理旧备份；但日常维护入口 `save-mode-maintenance.py` 默认会清理更旧的 store 备份版本、只保留最近 50 个（可用 `--keep` 调整，先用 `--dry-run` 预览）。需要更长历史请调大 `--keep` 或另做外部备份。
-- 示例中的 `PreToolUse` 钩子拒绝 `Write`／`Edit`／`MultiEdit` 直接覆盖交接条，其他文件照常编辑。**它不是权限沙箱**：编辑器、普通 shell 重定向和没有挂钩子的客户端不会参与锁；所有写入者必须走同一个存档入口，才能保证互不覆盖。
+它会读取当前版本、更新时间和最近存档摘要，再通过 `handoff-store` 版本化保存。需要完全控制正文时，仍可使用手工入口：
+
+```sh
+python3 -I scripts/handoff-store.py read
+python3 -I scripts/handoff-store.py save --expect '<revision>' --from '<draft-path>'
+python3 -I scripts/handoff-store.py history
+python3 -I scripts/handoff-store.py restore --expect '<current-revision>' --version '<backup-version>'
+```
+
+- `read` 第一行是包含 `revision` 的 JSON，后面是 Markdown 正文；手工保存时不要把 JSON 写进草稿。
+- `save` 在同一把锁内核对版本、备份旧档并原子替换；正文相同会返回 `unchanged`。
+- **退出码 3** 表示冲突；重读最新正文、合并双方改动后再保存，不要只换版本号盲重试。
+- 启用 `PreToolUse` 钩子时，`Write`／`Edit`／`MultiEdit` 可以直接编辑交接条；守卫会在编辑前把旧正文快照到 `assistant/.hooks/handoff-store/direct-edit/`。备份失败时才拒绝编辑。
+- **它不是权限沙箱**：普通 shell 重定向和没有挂钩子的客户端不会参与锁或自动备份；重要工作仍建议使用 checkpoint。
 
 ## 开场与续接检查
 
-`SessionStart` 只发指针，不注入正文，也不自动选择上一次的项目。对已提示过的会话不重复 `resume` 提示；`compact` 重发指针。新请求优先，确实续接或需要前情时才读。若检测到存档备份超过 7 天未更新，指针后会追加一行提醒（备份目录取 `$SAVE_MODE_BACKUP_DIR`、`assistant/.hooks/backup-dir` 标记或 `<workspace>/backups`）。年龄按目录里最新的 **`*.tar.gz` 或 `*.tgz`** 文件的修改时间计算；若你的备份脚本输出 `.zip` 等其它扩展名，提醒不会触发。
+`SessionStart` 注入最多 3 条当前焦点和完整交接条路径，不注入整份正文，也不自动选择上一次的项目。对已提示过的会话不重复 `resume` 提示；`compact` 重发焦点摘要。新请求优先，确实续接或需要前情时才读。若检测到存档备份超过 7 天未更新，摘要后会追加一行提醒（备份目录取 `$SAVE_MODE_BACKUP_DIR`、`assistant/.hooks/backup-dir` 标记、`<workspace>/backups` 或 `<workspace>/backups/full`）。年龄按目录里最新的 **`*.tar.gz`、`*.tgz` 或 `*.7z`** 文件的修改时间计算。
 
 `Stop` 最多从 transcript 尾部读 **2 MiB**，只检查能确认边界的最新一轮。只有明确续接（如「继续上次任务」或 `continue where we left off`）且未确认读档成功时，才发一次**不拦截回复**的提示。普通闲聊不会提示。用调用 ID 匹配工具结果：未完成、失败或空读不算成功；结构化的存档回执单独标记为已保存、已恢复或未变化，不当作已读。任意 shell 读写不在检测范围。检查按用户轮次记录，压缩边界之前的读档不视为当前证据，不依赖需要在压缩时清理的全会话标记。最近 200 条相关检查写到 `assistant/.hooks/protocol/checks.jsonl`，不保存原文。
 
@@ -41,9 +45,9 @@ python3 -I hooks/handoff-store.py restore --expect '<current-revision>' --versio
 项目代号只用小写字母、数字、连字符，比如 `release`。在 `assistant/project-memory/release/` 放该项目的索引和已确认的事实，每条事实一个文件；索引使用 `- [标题](note.md) — 一句话摘要`。项目索引引用同目录内的 Markdown 文件，不跨目录；外部 URL 可以做参考链接，但不会当作记忆文件。
 
 ```sh
-python3 -I hooks/memory-find.py --project release 发布 窗口
-python3 -I hooks/memory-find.py --shared 部署
-python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --strict
+python3 -I scripts/memory-find.py --project release 发布 窗口
+python3 -I scripts/memory-find.py --shared 部署
+python3 -I scripts/memory-lint.py --memory-dir assistant/project-memory/release --strict
 ```
 
 检索标题、文件名和摘要，关键词须全部匹配，默认最多返回五个绝对路径。它默认不读取正文，也不自动扩查其他项目；显式加 `--body` 时，若索引命中不足 `--limit`，会继续扫描同目录下不超过 256 KB 的常规 `.md` 正文（跳过索引文件与符号链接），正文命中输出 `路径:行号: 片段`。`--shared` 和巡检默认优先使用工作区的 `memory/`，否则尝试 Claude 的项目记忆目录；可用 `--memory-dir` 显式指定。已有记忆不自动迁移。索引同步和巡检都按需手动跑，开场不会读、写或扫描索引。`--strict` 只因断链、漏索引、重复、必要元数据缺失等结构问题返回 1；超长、条目多和陈旧只是整理建议。
@@ -61,18 +65,18 @@ python3 -I hooks/memory-lint.py --memory-dir assistant/project-memory/release --
 先建索引：
 
 ```sh
-python3 -I hooks/session-index.py
+python3 -I scripts/session-index.py
 ```
 
 查询：
 
 ```sh
-python3 -I hooks/session-search.py 关键词
-python3 -I hooks/session-search.py --sessions
-python3 -I hooks/session-search.py --role assistant 回滚
-python3 -I hooks/session-search.py --after 2026-12-13 --prefer-text PATCHED
-python3 -I hooks/session-search.py --stats
-python3 -I hooks/session-search.py --any 关键词一 关键词二
+python3 -I scripts/session-search.py 关键词
+python3 -I scripts/session-search.py --sessions
+python3 -I scripts/session-search.py --role assistant 回滚
+python3 -I scripts/session-search.py --after 2026-12-13 --prefer-text PATCHED
+python3 -I scripts/session-search.py --stats
+python3 -I scripts/session-search.py --any 关键词一 关键词二
 ```
 
 - 会话检索需要 **SQLite ≥ 3.34**（内置 FTS5 `trigram`）；不满足时仅会话索引不可用，其它功能不受影响。
@@ -105,16 +109,16 @@ python3 -I hooks/session-search.py --any 关键词一 关键词二
 }
 ```
 
-默认保留最近 **7 天、最多 100 个会话、每段最多 600 字符**，每个会话只留最新的成对文本预览。用原答复时间计龄，不因反复关闭会话而延长。可以设置 `--retention-days`（1–30）、`--max-records`（1–200）、`--preview-chars`（1–1,200）。移除这条钩子，或在命令末尾加 `--disabled`，即可停止捕获。已有预览在下次捕获钩子运行（含 `--disabled`）或手动跑 `python3 -I hooks/session-end-capture.py --prune` 时裁剪；没有定时任务。使用自定义参数时，手动裁剪也传入相同参数。
+默认保留最近 **7 天、最多 100 个会话、每段最多 600 字符**，每个会话只留最新的成对文本预览。用原答复时间计龄，不因反复关闭会话而延长。可以设置 `--retention-days`（1–30）、`--max-records`（1–200）、`--preview-chars`（1–1,200）。移除这条钩子，或在命令末尾加 `--disabled`，即可停止捕获。已有预览在下次捕获钩子运行（含 `--disabled`）或手动跑 `python3 -I scripts/session-end-capture.py --prune` 时裁剪；没有定时任务。使用自定义参数时，手动裁剪也传入相同参数。
 
 预览保存在 `assistant/.hooks/session-inbox.jsonl`，不自动注入模型或写入长期记忆。脱敏尽力而为，不能替代避免输入敏感数据。脚本不改写原始会话日志，也不修改旧版本留下的 `session-inbox.jsonl.1`；若曾产生旧归档请单独检查和清理。需要时可手动运行 `session-start-context.py` 查看待阅数量（最早一条超过 1 天会显示积压天数），`session-ack.py` 只标记已阅，不删除数据。已阅标记 `assistant/.hooks/last-seen` 默认写成 JSON 映射（`session_id` → 该会话当前预览的 `ts`）：只有会话产生了新预览（`ts` 变化）才重新算待阅，因此「答复较早但进程很晚才结束」的会话不会被误跳过。兼容旧的纯时间戳格式文件；显式 `--ts`（不带 `--session`）仍写旧式时间戳标记（非法时间戳返回 1 不写入），`--session <id>` 只确认指定会话，`--dry-run` 只预览不写。
 
 ## 日常维护
 
 ```sh
-python3 -I hooks/save-mode-maintenance.py
-python3 -I hooks/save-mode-maintenance.py --archive --days 7
-python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools/save-mode-backup.py
+python3 -I scripts/save-mode-maintenance.py
+python3 -I scripts/save-mode-maintenance.py --archive --days 7
+python3 -I scripts/save-mode-maintenance.py --backup --backup-tool assistant/tools/save-mode-backup.py
 ```
 
 - `save-mode-maintenance.py` 依次检查交接条余量（超过 12,000 字节或 120 行报错，余量低于 1,500 字节提醒，单条「当前主线」超过 1,000 字节点名提醒）、`handoff-store` 旧版本（默认保留 50）、记忆巡检、索引缺漏、会话索引（库存在时；超过 300 MB 会提醒可用 `--rebuild --max-tool-chars 2048 --max-text-chars 4096` 重建，或用 `--prune-older-than DAYS` 清理过旧消息）、待阅预览和备份年龄（仅认 `*.tar.gz` / `*.tgz`）。归档、prune、索引同步子命令非零退出码会列入「提醒」。默认 workspace 遵循 `CLAUDE_PROJECT_DIR`（可 `--workspace` 指定）。
@@ -130,7 +134,7 @@ python3 -I hooks/save-mode-maintenance.py --backup --backup-tool assistant/tools
 ## 本地验证
 
 ```sh
-python3 -I hooks/selftest.py
+python3 -I scripts/selftest.py
 ```
 
 自检只使用临时文件，覆盖并发保存与恢复、续接检查、项目检索隔离、热/冷记忆、会话索引与清理、巡检、预览留存、维护入口与安装示例；CI 会执行这份自检。不需要连接 Claude 服务或提供密钥。

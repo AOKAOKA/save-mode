@@ -70,7 +70,12 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    path = (Path(args.index) if args.index else default_index(args.workspace, args.memory_dir)).resolve()
+    raw_path = (Path(args.index).expanduser() if args.index
+                else default_index(args.workspace, args.memory_dir))
+    if raw_path.is_symlink():
+        print(f"拒绝符号链接索引：{raw_path}", file=sys.stderr)
+        return 1
+    path = raw_path.resolve()
     if not path.is_file():
         print(f"索引不存在：{path}", file=sys.stderr)
         return 1

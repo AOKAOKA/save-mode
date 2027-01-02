@@ -85,7 +85,8 @@ def _security_findings(name, text):
 
 
 def _is_pinned(fields):
-    return str(fields.get("pinned", "")).strip().lower() in _PINNED_VALUES
+    return any(str(fields.get(key, "")).strip().lower() in _PINNED_VALUES
+               for key in ("pinned", "metadata.pinned"))
 
 
 def lint(memory_dir, index, cold_index=None, *, max_index_lines, max_line_chars, stale_days,

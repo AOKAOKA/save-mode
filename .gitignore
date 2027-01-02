@@ -3,5 +3,9 @@ __pycache__/
 .DS_Store
 /assistant/.hooks/
 /.claude/settings.local.json
+/INSTALL-MANIFEST.json
+/backups/
+/save-mode-install-backups/
+/save-mode-uninstall-backups/
 .memory-index.lock
 .save-mode-*

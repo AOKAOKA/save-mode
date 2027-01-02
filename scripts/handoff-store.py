@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read, save and restore a handoff using optimistic revision checks."""
+"""Read, save and restore a handoff; auto-backup direct edits before they happen."""
 
 import argparse
 import datetime
@@ -20,6 +20,8 @@ MAX_LINES = 120
 MAX_BYTES = 12_000
 READ_LIMIT = 1024 * 1024  # Allow repairing an oversized legacy handoff.
 REVISION = re.compile(r"[0-9a-f]{64}-[0-9a-f]{24}")
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 class Conflict(Exception):
@@ -41,7 +43,7 @@ def revision(info, data):
 
 def snapshot(path):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
     except FileNotFoundError:
         return "missing", None
     with os.fdopen(fd, "rb") as stream:
@@ -96,13 +98,22 @@ def guard(path):
     if not isinstance(name, str) or not name:
         return
     target = Path(event.get("cwd") or Path.cwd()) / name
-    if target.parent.resolve() / target.name == path or target.resolve() == path:
+    if target.parent.resolve() / target.name != path and target.resolve() != path:
+        return
+    try:
+        backups = path.parent / ".hooks" / "handoff-store" / "direct-edit"
+        with lock(backups / ".lock", timeout=5):
+            seen, old = snapshot(path)
+            if old is not None:
+                backups.mkdir(parents=True, exist_ok=True, mode=0o700)
+                stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+                backup = backups / f"{stamp}-{seen[:12]}.md"
+                replace_bytes(backup, old, durable=False)
+                os.chmod(backup, 0o600)
+    except (OSError, RuntimeError, ValueError, Conflict) as exc:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": (
-                f"Use python3 -I {HERE / 'handoff-store.py'} read to get the handoff revision. "
-                "Edit a separate draft, then run save --expect <revision> --from <draft>."
-            ),
+            "permissionDecisionReason": f"HANDOFF 自动备份失败，拒绝直接编辑：{exc}",
         }}))
 
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Offline regression tests for Save Mode. All state lives in temporary directories."""
 
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -87,6 +90,26 @@ class SaveModeTests(unittest.TestCase):
         return [message("user", prompt, uuid=ident), message("assistant", answer,
                     timestamp=(self.now - timedelta(seconds=seconds_ago)).isoformat())]
 
+    def restore_source(self):
+        source = self.workspace / "restore-source"
+        source.mkdir()
+        payloads = {
+            "workspace/CLAUDE.md": b"# Restored rules\n",
+            "workspace/assistant/HANDOFF.md": b"# Restored handoff\n",
+            "memory/MEMORY.md": b"# Restored memory\n",
+            "restore.py": (HERE / "restore.py").read_bytes(),
+        }
+        files = []
+        for rel, data in payloads.items():
+            path = source / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            files.append({"path": rel, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        manifest = {"format": "ccc-save-mode-full-backup-v1", "files": files,
+                    "source_workspace": str(self.workspace), "source_workspace_aliases": [str(self.workspace)]}
+        (source / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return source
+
     def test_versioned_saves_conflict_merge_and_restore(self):
         old = self.revision()
         drafts = [self.workspace / f"draft {i}.md" for i in range(2)]
@@ -152,14 +175,123 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(self.handoff.read_bytes(), self.baseline)
 
     def test_direct_write_guard_includes_multiedit_but_not_other_paths(self):
-        for tool in ("Write", "Edit", "MultiEdit"):
+        backup_dir = self.state / "handoff-store" / "direct-edit"
+        for index, tool in enumerate(("Write", "Edit", "MultiEdit"), 1):
             event = {**self.event, "tool_name": tool, "tool_input": {"file_path": "assistant/HANDOFF.md"}}
-            response = json.loads(self.run_script("handoff-store.py", "guard", event=event))
-            self.assertEqual(response["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertFalse(self.run_script("handoff-store.py", "guard", event=event))
+            self.assertEqual(len(list(backup_dir.glob("*.md"))), index)
             event["tool_input"]["file_path"] = "assistant/draft.md"
             self.assertFalse(self.run_script("handoff-store.py", "guard", event=event))
+            self.assertEqual(len(list(backup_dir.glob("*.md"))), index)
         self.assertFalse(self.run_script("handoff-store.py", "guard", event={**self.event, "tool_name": "Read",
                                           "tool_input": {"file_path": str(self.handoff)}}))
+        self.assertEqual(len(list(backup_dir.glob("*.md"))), 3)
+
+    def test_checkpoint_updates_recent_and_timestamp(self):
+        report = self.run_script("save-mode-checkpoint.py", "--workspace", self.workspace,
+                                 "--summary", "测试存档结论")
+        self.assertIn('"result": "saved"', report)
+        text = self.handoff.read_text(encoding="utf-8")
+        self.assertIn("## 最近存档", text)
+        self.assertIn("测试存档结论", text)
+        self.assertIn("最后更新：", text)
+
+    def test_memory_write_and_review(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "test-fact", "--description", "测试事实", "--type", "project",
+                        "--body", "这是一个跨会话有用的事实。")
+        self.assertTrue((mem / "test-fact.md").is_file())
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "bad-secret", "--description", "bad",
+                        "--body", "api_key=sk-1234567890abcdef", status=1)
+        self.assertFalse((mem / "bad-secret.md").exists())
+        report = json.loads(self.run_script("memory-review.py", "--workspace", self.workspace,
+                                            "--memory-dir", mem, "--json"))
+        self.assertEqual(report["memory_dir"], str(mem.resolve()))
+
+    def test_uninstall_is_safe_and_dry_run_by_default(self):
+        target = self.workspace / "skills" / "save-mode"
+        self.run_script("install.py", "--source", HERE.parent, "--target", target)
+        cache = target / "scripts" / "__pycache__"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "transient.pyc").write_bytes(b"x")
+        hooks = self.workspace / "hooks"
+        hooks.mkdir(exist_ok=True)
+        shutil.copy2(HERE / "session-start-pointer.py", hooks / "session-start-pointer.py")
+        (hooks / "custom.py").write_text("# user hook\n", encoding="utf-8")
+        before = self.handoff.read_bytes()
+        self.run_script("uninstall.py", "--target", target, "--workspace", self.workspace,
+                        "--remove-workspace-hooks")
+        self.assertTrue(target.is_dir())
+        self.run_script("uninstall.py", "--target", target, "--workspace", self.workspace,
+                        "--remove-workspace-hooks", "--yes")
+        self.assertFalse(target.exists())
+        self.assertFalse((hooks / "session-start-pointer.py").exists())
+        self.assertTrue((hooks / "custom.py").exists())
+        self.assertEqual(self.handoff.read_bytes(), before)
+        self.assertTrue(list((self.workspace / "backups" / "skill-uninstall").glob("*.tar.gz")))
+
+    def test_install_uninstall_reject_unsafe_paths(self):
+        target = self.workspace / "skills" / "save-mode"
+        self.run_script("install.py", "--source", HERE.parent, "--target", target)
+        self.run_script("install.py", "--source", HERE.parent, "--target", target, status=1)
+        link = self.workspace / "skills" / "link"
+        link.symlink_to(target, target_is_directory=True)
+        self.run_script("install.py", "--source", HERE.parent, "--target", link, "--force", status=1)
+        self.run_script("uninstall.py", "--target", link, "--yes", status=1)
+        manifest_path = target / "INSTALL-MANIFEST.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"].append({"path": "../outside", "size": 0, "sha256": ""})
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.run_script("uninstall.py", "--target", target, "--yes", status=1)
+        target2 = self.workspace / "skills2" / "save-mode"
+        self.run_script("install.py", "--source", HERE.parent, "--target", target2)
+        self.run_script("uninstall.py", "--target", target2, "--yes",
+                        "--backup-dir", target2 / "inside", status=1)
+
+    def test_memory_write_rejects_unsafe_description_and_symlink(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "bad-desc", "--description", "api_key=sk-1234567890abcdef",
+                        "--body", "事实", status=1)
+        outside = self.workspace / "outside.md"
+        outside.write_text("do not touch\n", encoding="utf-8")
+        (mem / "link.md").symlink_to(outside)
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "link", "--description", "link", "--body", "事实", "--force", status=1)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "do not touch\n")
+
+    def test_memory_write_uses_assistant_memory_layout(self):
+        mem = self.workspace / "assistant" / "memory"
+        mem.mkdir(parents=True)
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        self.run_script("memory-write.py", "--workspace", self.workspace,
+                        "--name", "assistant-layout", "--description", "布局测试",
+                        "--body", "使用 assistant/memory")
+        self.assertTrue((mem / "assistant-layout.md").is_file())
+
+    def test_uninstall_restores_workspace_templates(self):
+        (self.workspace / "CLAUDE.md").write_text("# old rules\n", encoding="utf-8")
+        (self.workspace / "AGENTS.md").write_text("# old agents\n", encoding="utf-8")
+        target = self.workspace / "skills" / "save-mode"
+        self.run_script("install.py", "--source", HERE.parent, "--target", target,
+                        "--workspace", self.workspace, "--apply-workspace")
+        self.assertTrue((self.workspace / "START-HERE.md").is_file())
+        self.run_script("uninstall.py", "--target", target, "--workspace", self.workspace, "--yes")
+        self.assertEqual((self.workspace / "CLAUDE.md").read_text(encoding="utf-8"), "# old rules\n")
+        self.assertEqual((self.workspace / "AGENTS.md").read_text(encoding="utf-8"), "# old agents\n")
+        self.assertFalse((self.workspace / "START-HERE.md").exists())
+
+    def test_doctor_reports_install_state(self):
+        report = json.loads(self.run_script("doctor.py", "--workspace", self.workspace, "--json"))
+        self.assertTrue(report["ok"])
+        self.assertIn("python", report["info"])
+        self.assertIn("memory_dir", report["info"])
 
     def test_pointer_is_one_line_with_resume_dedupe_and_compact_refresh(self):
         def pointer(source, session="fixture"):
@@ -171,6 +303,22 @@ class SaveModeTests(unittest.TestCase):
         self.assertFalse(pointer("resume"))
         self.assertEqual(pointer("compact"), first)
         self.assertEqual(pointer("resume", "another-session"), first)
+
+    def test_pointer_shows_up_to_three_focus_entries(self):
+        self.handoff.write_text(
+            "# Handoff\n\n## 当前焦点（最多 3 条）\n\n"
+            "- **项目一**：状态一\n- **项目二**：状态二\n- **项目三**：状态三\n- **项目四**：状态四\n\n"
+            "## 待办\n\n- [ ] 不注入这里\n",
+            encoding="utf-8",
+        )
+        out = self.run_script("session-start-pointer.py",
+                              event={"source": "startup", "session_id": "focus-summary"})
+        self.assertIn("当前焦点", out)
+        self.assertIn("项目一", out)
+        self.assertIn("项目三", out)
+        self.assertNotIn("项目四", out)
+        self.assertNotIn("不注入这里", out)
+        self.assertIn(str(self.handoff), out)
 
     def test_pointer_backup_reminder_when_stale(self):
         backups = self.workspace / "backups"
@@ -189,6 +337,21 @@ class SaveModeTests(unittest.TestCase):
         out = self.run_script("session-start-pointer.py",
                               event={"source": "startup", "session_id": "remind-2"})
         self.assertEqual(len(out.splitlines()), 1, out)
+        full = backups / "full"
+        full.mkdir()
+        fresh7z = full / "full-backup-fresh.7z"
+        fresh7z.write_bytes(b"x")
+        out = self.run_script("session-start-pointer.py",
+                              event={"source": "startup", "session_id": "remind-3"})
+        self.assertEqual(len(out.splitlines()), 1, out)
+        os.utime(fresh, (old_ts, old_ts))
+        out = self.run_script("session-start-pointer.py",
+                              event={"source": "startup", "session_id": "remind-4"})
+        self.assertEqual(len(out.splitlines()), 1, out)
+        os.utime(fresh7z, (old_ts, old_ts))
+        out = self.run_script("session-start-pointer.py",
+                              event={"source": "startup", "session_id": "remind-5"})
+        self.assertEqual(len(out.splitlines()), 2, out)
 
     def test_chat_and_stop_hook_active_do_not_remind(self):
         for prompt in ("你好", "resume?", "continue explaining this", "a fresh task"):
@@ -1250,8 +1413,8 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(set(config), {"SessionStart", "Stop", "PreToolUse"})
         cases = {"SessionStart": ("[Save Mode]", {"source": "startup"}),
                  "Stop": ("systemMessage", {}),
-                 "PreToolUse": ("permissionDecision", {"tool_name": "MultiEdit",
-                                   "tool_input": {"file_path": str(self.handoff)}})}
+                 "PreToolUse": (None, {"tool_name": "MultiEdit",
+                                  "tool_input": {"file_path": str(self.handoff)}})}
         write_rows(self.transcript, [message("user", "继续", uuid="fixture-turn")])
         for event, (expected, extra) in cases.items():
             hook = config[event][0]["hooks"][0]
@@ -1260,9 +1423,507 @@ class SaveModeTests(unittest.TestCase):
                                   input=json.dumps({**self.event, **extra}), text=True,
                                   encoding="utf-8", capture_output=True, timeout=20)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn(expected, proc.stdout)
+            if expected is None:
+                self.assertFalse(proc.stdout.strip())
+                self.assertTrue(list((self.state / "handoff-store" / "direct-edit").glob("*.md")))
+            else:
+                self.assertIn(expected, proc.stdout)
         self.assertFalse(self.inbox.exists())
 
+
+    def test_install_rejects_source_inside_target_and_missing_workspace(self):
+        target = self.workspace / "target"
+        source = target / "src"
+        source.mkdir(parents=True)
+        (source / "SKILL.md").write_text("---\nname: save-mode\n---\n", encoding="utf-8")
+        important = target / "important.txt"
+        important.write_text("keep me\n", encoding="utf-8")
+        self.run_script("install.py", "--source", source, "--target", target, "--force", status=1)
+        self.assertEqual(important.read_text(encoding="utf-8"), "keep me\n")
+        self.assertTrue((source / "SKILL.md").is_file())
+
+        target2 = self.workspace / "skills" / "save-mode"
+        self.run_script("install.py", "--source", HERE.parent, "--target", target2,
+                        "--workspace", self.workspace / "missing", "--apply-workspace", status=1)
+        self.assertFalse(target2.exists())
+
+        external_source = self.workspace.parent / "external-source"
+        external_source.mkdir()
+        (external_source / "SKILL.md").write_text("---\nname: save-mode\n---\n", encoding="utf-8")
+        self.run_script("install.py", "--source", external_source, "--target", self.workspace,
+                        "--workspace", self.workspace, "--apply-workspace", "--force", status=1)
+        self.assertTrue(self.handoff.is_file())
+
+        workspace_named_like_skill = self.workspace.parent / "save-mode"
+        workspace_named_like_skill.mkdir()
+        important = workspace_named_like_skill / "important.txt"
+        important.write_text("keep me\n", encoding="utf-8")
+        self.run_script("install.py", "--source", external_source, "--target", workspace_named_like_skill,
+                        "--force", status=1)
+        self.assertEqual(important.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_restore_rejects_unlisted_files_and_target_symlinks(self):
+        source = self.restore_source()
+        extra = source / "workspace" / "hooks" / "unlisted.py"
+        extra.parent.mkdir(parents=True)
+        extra.write_text("# unlisted\n", encoding="utf-8")
+        target = self.workspace / "restored"
+        self.run_script("restore.py", "--source", source, "--workspace", target, "--dry-run", status=1)
+        self.assertFalse(target.exists())
+        extra.unlink()
+
+        outside = self.workspace / "outside"
+        outside.mkdir()
+        target.mkdir()
+        (target / "assistant").symlink_to(outside, target_is_directory=True)
+        self.run_script("restore.py", "--source", source, "--workspace", target, "--force", status=1)
+        self.assertFalse((outside / "HANDOFF.md").exists())
+
+    def test_uninstall_restore_preflight_failure_keeps_skill(self):
+        (self.workspace / "CLAUDE.md").write_text("# old rules\n", encoding="utf-8")
+        target = self.workspace / "skills" / "save-mode"
+        self.run_script("install.py", "--source", HERE.parent, "--target", target,
+                        "--workspace", self.workspace, "--apply-workspace")
+        manifest = json.loads((target / "INSTALL-MANIFEST.json").read_text(encoding="utf-8"))
+        Path(manifest["workspace_migration"]["backup"]).write_bytes(b"corrupt")
+        self.run_script("uninstall.py", "--target", target, "--workspace", self.workspace,
+                        "--yes", status=1)
+        self.assertTrue(target.is_dir())
+
+    def test_memory_index_symlinks_are_rejected(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        outside = self.workspace / "outside-index.txt"
+        outside.write_text("do not touch\n", encoding="utf-8")
+        (mem / "MEMORY.md").symlink_to(outside)
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "blocked", "--description", "blocked",
+                        "--body", "不应写入", status=1)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "do not touch\n")
+        self.assertFalse((mem / "blocked.md").exists())
+        self.run_script("memory-index-trim.py", "--memory-dir", mem, status=1)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "do not touch\n")
+
+    def test_memory_first_write_creates_hot_index(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "first-fact", "--description", "首次写入",
+                        "--body", "空目录中的第一条长期事实。")
+        self.assertTrue((mem / "MEMORY.md").is_file())
+        self.assertIn("first-fact.md", (mem / "MEMORY.md").read_text(encoding="utf-8"))
+
+    def test_aws_secret_is_rejected_and_redacted(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        secret = "ABCDEFGHIJKLMNOP"
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "aws-secret", "--description", "bad",
+                        "--body", f"AWS_SECRET_ACCESS_KEY={secret}", status=1)
+        self.assertFalse((mem / "aws-secret.md").exists())
+
+        transcripts = self.workspace / "transcripts"
+        transcripts.mkdir()
+        write_rows(transcripts / "s.jsonl", [message("user", f"AWS_SECRET_ACCESS_KEY={secret}", uuid="u1")])
+        self.state.mkdir(parents=True, exist_ok=True)
+        db = self.state / "sessions.db"
+        self.run_script("session-index.py", "--db", db, "--transcript-dir", transcripts)
+        conn = sqlite3.connect(db)
+        try:
+            content = conn.execute("SELECT content FROM messages").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertNotIn(secret, content)
+        self.assertIn("[REDACTED]", content)
+
+    def test_memory_find_body_redacts_secrets(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        (mem / "deep.md").write_text(
+            "---\nname: deep\ndescription: deep\n---\n\n"
+            "needle-token api_key=sk-1234567890abcdef\n", encoding="utf-8")
+        out = self.run_script("memory-find.py", "--shared", "--body", "needle-token")
+        self.assertNotIn("sk-1234567890abcdef", out)
+        self.assertIn("[REDACTED]", out)
+
+    def test_memory_writer_pin_is_honored_by_lint(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "pinned-fact", "--description", "置顶事实",
+                        "--body", "跨会话常驻。", "--pin")
+        old = datetime.now().timestamp() - 10 * 86400
+        os.utime(mem / "pinned-fact.md", (old, old))
+        report = json.loads(self.run_script("memory-lint.py", "--memory-dir", mem,
+                                            "--json", "--stale-days", "1"))
+        self.assertIn("pinned-fact.md", report["pinned"])
+        self.assertNotIn("pinned-fact.md", report["stale"])
+
+    def test_last_prompt_without_uuid_triggers_protocol_check(self):
+        write_rows(self.transcript, [{"type": "last-prompt", "lastPrompt": "继续上次任务"}])
+        out = self.run_script("protocol-check.py", event=self.event)
+        self.assertIn("systemMessage", json.loads(out))
+        self.assertTrue(self.checks.is_file())
+
+    def test_last_prompt_uses_latest_and_distinct_turns(self):
+        write_rows(self.transcript, [
+            {"type": "last-prompt", "lastPrompt": "你好"},
+            {"type": "last-prompt", "lastPrompt": "继续上次任务"},
+        ])
+        out = self.run_script("protocol-check.py", event=self.event)
+        self.assertIn("systemMessage", json.loads(out))
+
+        read = call("Read", "read", file_path=str(self.handoff))
+        done = result("read", "1\t# Handoff\n2\t- body", toolUseResult={"file": {"numLines": 2}})
+        write_rows(self.transcript, [
+            {"type": "last-prompt", "lastPrompt": "继续上次任务"}, read, done,
+            {"type": "last-prompt", "lastPrompt": "继续上次任务"},
+        ])
+        out = self.run_script("protocol-check.py", event=self.event)
+        self.assertIn("systemMessage", json.loads(out))
+        self.assertFalse(read_rows(self.checks)[-1]["read"])
+
+    def test_last_prompt_turn_id_is_stable_when_tail_window_slides(self):
+        with self.transcript.open("wb") as stream:
+            stream.write(b'{"type":"progress","filler":"')
+            stream.write(b"x" * 1_500_000)
+            stream.write(b'"}\n')
+            stream.write(b'{"type":"last-prompt","lastPrompt":"continue where we left off"}\n')
+        out = self.run_script("protocol-check.py", event=self.event)
+        self.assertIn("systemMessage", json.loads(out))
+        before = read_rows(self.checks)
+        with self.transcript.open("ab") as stream:
+            stream.write(b'{"type":"progress","filler":"')
+            stream.write(b"y" * 600_000)
+            stream.write(b'"}\n')
+        self.assertFalse(self.run_script("protocol-check.py", event=self.event))
+        self.assertEqual(read_rows(self.checks), before)
+
+    @unittest.skipUnless(shutil.which("7z"), "7z not installed")
+    def test_backup_memory_slug_and_explicit_home_isolation(self):
+        workspace = self.workspace / "work_space"
+        (workspace / "assistant").mkdir(parents=True)
+        (workspace / "assistant" / "HANDOFF.md").write_text("# handoff\n", encoding="utf-8")
+        home = self.workspace / "fake-home"
+        slug = re.sub(r"[^a-zA-Z0-9-]", "-", str(workspace.resolve()))
+        memory = home / ".claude" / "projects" / slug / "memory"
+        memory.mkdir(parents=True)
+        out = self.run_script("backup.py", "--workspace", workspace, "--home", home,
+                              "--out", self.workspace / "out", "--dry-run")
+        self.assertIn(str(memory), out)
+        empty_home = self.workspace / "empty-home"
+        empty_home.mkdir()
+        self.run_script("backup.py", "--workspace", workspace, "--home", empty_home,
+                        "--out", self.workspace / "out2", "--dry-run", status=1)
+
+    def test_backup_rotation_keeps_new_archive_and_hides_password_argv(self):
+        bin_dir = self.workspace / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "7z"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "with Path(os.environ['FAKE_7Z_LOG']).open('a', encoding='utf-8') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1] == 'a':\n"
+            "    archive = next(Path(item) for item in sys.argv[2:] if item.endswith('.7z'))\n"
+            "    archive.write_bytes(b'fake')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake, 0o700)
+        log = self.workspace / "7z-argv.jsonl"
+        self.env["PATH"] = str(bin_dir) + os.pathsep + self.env.get("PATH", "")
+        self.env["FAKE_7Z_LOG"] = str(log)
+        (self.workspace / "CLAUDE.md").write_text("# rules\n", encoding="utf-8")
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        home = self.workspace / "home"
+        home.mkdir()
+        out = self.workspace / "out"
+        out.mkdir()
+        old = out / "full-backup-old.7z"
+        old.write_bytes(b"old")
+        future = datetime.now().timestamp() + 86400
+        os.utime(old, (future, future))
+        self.run_script("backup.py", "--workspace", self.workspace, "--home", home,
+                        "--out", out, "--passphrase-dir", self.workspace / "pass", "--keep", "1")
+        archives = list(out.glob("*.7z"))
+        self.assertEqual(len(archives), 1, archives)
+        self.assertNotEqual(archives[0], old)
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(all(not any(arg.startswith("-p") and len(arg) > 2 for arg in call) for call in calls))
+
+    @unittest.skipUnless(shutil.which("7z"), "7z not installed")
+    def test_cli_backup_custom_paths(self):
+        (self.workspace / "CLAUDE.md").write_text("# rules\n", encoding="utf-8")
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        home = self.workspace / "home"
+        home.mkdir()
+        out = self.workspace / "custom out"
+        passwords = self.workspace / "custom passwords"
+        self.run_script("save-mode", "--workspace", self.workspace, "backup",
+                        "--out", out, "--passphrase-dir", passwords)
+        self.assertTrue(list(out.glob("full-backup-*.7z")))
+        self.assertTrue(list(passwords.glob("*.passphrase")))
+
+    @unittest.skipUnless(shutil.which("7z"), "7z not installed")
+    def test_real_7z_backup_restore_roundtrip(self):
+        (self.workspace / "CLAUDE.md").write_text("# rules\n", encoding="utf-8")
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        home = self.workspace / "home"
+        home.mkdir()
+        out = self.workspace / "out"
+        self.run_script("backup.py", "--workspace", self.workspace, "--home", home,
+                        "--out", out, "--passphrase-dir", self.workspace / "pass",
+                        "--compression-level", "0")
+        archive = next(out.glob("full-backup-*.7z"))
+        receipt = json.loads(archive.with_name(archive.name + ".receipt.json").read_text(encoding="utf-8"))
+        passphrase = Path(receipt["passphrase_file"]).read_text(encoding="utf-8").strip()
+        extracted = self.workspace / "extracted"
+        proc = subprocess.run(["7z", "x", f"-p{passphrase}", str(archive), f"-o{extracted}"],
+                              text=True, encoding="utf-8", capture_output=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        restored = self.workspace / "restored"
+        self.run_script("restore.py", "--source", extracted, "--workspace", restored)
+        self.assertEqual((restored / "CLAUDE.md").read_text(encoding="utf-8"), "# rules\n")
+        self.assertEqual((restored / "assistant" / "HANDOFF.md").read_bytes(), self.handoff.read_bytes())
+        self.assertTrue((restored / "memory" / "MEMORY.md").is_file())
+
+
+    def test_workspace_hooks_upgrade_and_rollback_is_lossless(self):
+        hooks_dir = self.workspace / "hooks"
+        hooks_dir.mkdir()
+        old_pointer = b"# old workspace pointer\n"
+        (hooks_dir / "session-start-pointer.py").write_bytes(old_pointer)
+        (hooks_dir / "priv-guard.py").write_text("# custom guard\n", encoding="utf-8")
+        (hooks_dir / "custom-extra.py").write_text("# custom extra\n", encoding="utf-8")
+        (hooks_dir / "selftest.py").write_text("# old workspace selftest\n", encoding="utf-8")
+        cfg_dir = self.workspace / ".claude"
+        cfg_dir.mkdir(exist_ok=True)
+        settings_path = cfg_dir / "settings.local.json"
+        settings_data = {
+            "permissions": {"allow": ["Bash(ls)"]},
+            "hooks": {
+                "SessionStart": [
+                    {"matcher": "startup", "hooks": [{"type": "command", "command": "python3 -I /old/workspace/hooks/handoff-inject.py", "timeout": 5}]},
+                    {"hooks": [{"type": "command", "command": f"python3 -I {hooks_dir}/session-start-pointer.py"}]},
+                ],
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": f"python3 -I {hooks_dir}/priv-guard.py"}]},
+                ],
+            },
+        }
+        settings_path.write_text(json.dumps(settings_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        raw_before = settings_path.read_bytes()
+        claude_before = (self.workspace / "CLAUDE.md").read_bytes() if (self.workspace / "CLAUDE.md").exists() else None
+
+        status = json.loads(self.run_script("save-mode", "--workspace", self.workspace, "hooks", "status", "--json"))
+        self.assertTrue(status["needs_upgrade"])
+        self.assertIn("handoff-inject.py", status["legacy_hooks_registered"])
+        self.assertTrue(status["stale_path_commands"])
+        self.assertIn("priv-guard.py", status["unmanaged_hooks_kept"])
+        self.assertIn("priv-guard.py", status["custom_hooks_registered"])
+
+        self.run_script("save-mode", "--workspace", self.workspace, "hooks", "upgrade")
+        self.assertEqual((hooks_dir / "session-start-pointer.py").read_bytes(), old_pointer)
+        self.assertEqual(settings_path.read_bytes(), raw_before)
+
+        out = json.loads(self.run_script("save-mode", "--workspace", self.workspace, "hooks", "upgrade", "--yes", "--json"))
+        self.assertEqual(out["result"], "upgraded")
+        self.assertEqual((hooks_dir / "session-start-pointer.py").read_bytes(),
+                         (HERE / "session-start-pointer.py").read_bytes())
+        for tool in ("install.py", "uninstall.py", "backup.py", "restore.py"):
+            self.assertFalse((hooks_dir / tool).exists(), tool)
+        self.assertEqual((hooks_dir / "selftest.py").read_text(encoding="utf-8"), "# old workspace selftest\n")
+        self.assertEqual((hooks_dir / "priv-guard.py").read_text(encoding="utf-8"), "# custom guard\n")
+        self.assertEqual((hooks_dir / "custom-extra.py").read_text(encoding="utf-8"), "# custom extra\n")
+
+        merged = json.loads(settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["permissions"], {"allow": ["Bash(ls)"]})
+        hook_text = json.dumps(merged["hooks"], ensure_ascii=False)
+        self.assertNotIn("handoff-inject.py", hook_text)
+        self.assertNotIn("/old/workspace", hook_text)
+        self.assertIn("session-start-pointer.py", hook_text)
+        self.assertIn("priv-guard.py", hook_text)
+        session_start_cmd = merged["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        proc = subprocess.run(["sh", "-c", session_start_cmd], cwd=self.workspace,
+                              env={**self.env, "CLAUDE_PROJECT_DIR": str(self.workspace)},
+                              input=json.dumps({"source": "startup", "session_id": "hooks-upgrade-smoke"}),
+                              text=True, encoding="utf-8", capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(str(self.handoff), proc.stdout)
+
+        status_after = json.loads(self.run_script("save-mode", "--workspace", self.workspace, "hooks", "status", "--json"))
+        self.assertFalse(status_after["needs_upgrade"])
+        self.assertEqual((self.workspace / "CLAUDE.md").exists(), claude_before is not None)
+
+        back = json.loads(self.run_script("save-mode", "--workspace", self.workspace, "hooks", "rollback", "--yes", "--json"))
+        self.assertEqual(back["result"], "rolled_back")
+        self.assertEqual((hooks_dir / "session-start-pointer.py").read_bytes(), old_pointer)
+        self.assertEqual(settings_path.read_bytes(), raw_before)
+        self.assertFalse((self.state / "workspace-hooks.json").exists())
+        self.assertTrue((hooks_dir / "priv-guard.py").is_file())
+
+    def test_workspace_hooks_rollback_refuses_post_upgrade_edits(self):
+        self.run_script("workspace-hooks.py", "upgrade", "--workspace", self.workspace, "--yes")
+        target = self.workspace / "hooks" / "protocol-check.py"
+        self.assertTrue(target.is_file())
+        settings_path = self.workspace / ".claude" / "settings.local.json"
+        self.assertTrue(settings_path.is_file())
+        target.write_text(target.read_text(encoding="utf-8") + "# user edit after upgrade\n", encoding="utf-8")
+
+        out = json.loads(self.run_script("workspace-hooks.py", "rollback", "--workspace", self.workspace, "--yes", status=1))
+        self.assertEqual(out["result"], "refused")
+        self.assertIn("# user edit after upgrade", target.read_text(encoding="utf-8"))
+
+        self.run_script("workspace-hooks.py", "rollback", "--workspace", self.workspace, "--yes", "--force")
+        self.assertFalse(target.exists())
+        self.assertFalse(settings_path.exists())
+
+    def test_workspace_hooks_preserves_existing_preview_and_custom_hooks(self):
+        cfg_dir = self.workspace / ".claude"
+        cfg_dir.mkdir(exist_ok=True)
+        settings_path = cfg_dir / "settings.local.json"
+        settings_path.write_text(json.dumps({
+            "hooks": {
+                "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 -I /somewhere/else/session-end-capture.py"}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "python3 -I /somewhere/else/custom-stop.py"}]}],
+            },
+        }), encoding="utf-8")
+        self.run_script("workspace-hooks.py", "upgrade", "--workspace", self.workspace, "--yes")
+        text = settings_path.read_text(encoding="utf-8")
+        self.assertIn("custom-stop.py", text)
+        self.assertIn("session-end-capture.py", text)
+        self.assertNotIn("/somewhere/else/session-end-capture.py", text)
+        self.assertIn("python3 -I /somewhere/else/custom-stop.py", text)
+        self.assertFalse((self.workspace / "hooks" / "uninstall.py").exists())
+
+    @unittest.skipUnless((HERE / "priv-guard.py").is_file(), "priv-guard is workspace-specific")
+    def test_priv_guard_allows_only_simple_readonly_priv(self):
+        self.env["PRIV_GUARD_STATE"] = str(self.state / "priv-approvals.json")
+
+        def bash(command):
+            return self.run_script("priv-guard.py", event={
+                **self.event, "tool_name": "Bash", "tool_input": {"command": command}})
+        for allowed in ("priv --status 2>&1 | head -5", "priv id",
+                        "priv 'cat /proc/self/status' 2>&1", "priv -- cat /proc/cmdline",
+                        "priv 'ls -la /data/local/tmp'", "su -c 'id'",
+                        "su -lc 'id'", "sh -c 'id'",
+                        "priv --status 2>/dev/null", "priv --status > /dev/null 2>&1",
+                        "cat <<'PY'\npriv 'rm -rf /data/local/tmp/x'\nPY",
+                        "cat <<EOF\npriv reboot\nEOF",
+                        "grep -n 'priv' /data/x/file"):
+            self.assertFalse(bash(allowed), allowed)
+        for denied in ("priv '/data/local/tmp/probe --run'",
+                       "priv 'cp /sdcard/a /data/local/tmp/a && chmod 755 /data/local/tmp/a'",
+                       "priv 'sh -c \"id\"'",
+                       "for i in 1 2; do priv \"/data/local/tmp/probe --run\"; done",
+                       "priv --keepalive on", "priv 'dmesg -c'",
+                       "su -c 'sh /sdcard/cccodroid/copy_apk.sh'",
+                       "echo $(priv 'rm -rf /data/local/tmp/x')",
+                       "echo \"<< EOF\"\npriv 'rm -rf /data/local/tmp/x'\nEOF",
+                       "timeout -s KILL 30 priv 'rm -rf /data/local/tmp/x'",
+                       "nice -n 10 priv 'rm -rf /data/local/tmp/x'",
+                       "env -u FOO priv 'rm -rf /data/local/tmp/x'",
+                       "echo $((1<<2))\npriv 'rm -rf /data/local/tmp/x'",
+                       "sh -c'priv reboot'", "bash -lc 'priv reboot'",
+                       "bash -cl 'priv reboot'", "bash -ec 'priv reboot'",
+                       "sh <<'EOF'\npriv reboot\nEOF", "bash <<< 'priv reboot'",
+                       "sh -c 'cat' <<'EOF'\npriv reboot\nEOF",
+                       "echo priv | sh", "eval 'priv reboot'",
+                       "echo reboot | xargs priv",
+                       "find /data/local/tmp -exec priv reboot {} \\;",
+                       "p=priv; $p reboot", "pri''v reboot",
+                       "busybox sh -c 'priv reboot'", "busybox priv reboot",
+                       "env -S 'priv reboot'", "strace -f priv reboot",
+                       "watch -n 1 priv reboot"):
+            response = json.loads(bash(denied))
+            self.assertEqual(response["hookSpecificOutput"]["permissionDecision"], "deny", denied)
+        approved = "priv 'cp /sdcard/a /data/local/tmp/a'"
+        self.run_script("priv-guard.py", "approve", approved)
+        self.assertFalse(bash(approved))
+        self.assertTrue(json.loads(bash(approved)), "approval must be one-time")
+        self.run_script("priv-guard.py", "approve", approved)
+        self.assertTrue(json.loads(bash(approved + " ")), "approval must match exact command")
+
+
+    @unittest.skipUnless(shutil.which("7z"), "7z not installed")
+    def test_backup_bundles_skill_and_restore_can_continue(self):
+        (self.workspace / "CLAUDE.md").write_text("# rules\n", encoding="utf-8")
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        home = self.workspace / "home"
+        home.mkdir()
+        out = self.workspace / "out"
+        self.run_script("backup.py", "--workspace", self.workspace, "--home", home,
+                        "--out", out, "--passphrase-dir", self.workspace / "pass",
+                        "--quick", "--compression-level", "0")
+        archive = next(out.glob("quick-backup-*.7z"))
+        receipt = json.loads(archive.with_name(archive.name + ".receipt.json").read_text(encoding="utf-8"))
+        passphrase = Path(receipt["passphrase_file"]).read_text(encoding="utf-8").strip()
+        extracted = self.workspace / "extracted-quick"
+        proc = subprocess.run(["7z", "x", f"-p{passphrase}", str(archive), f"-o{extracted}"],
+                              text=True, encoding="utf-8", capture_output=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        manifest = json.loads((extracted / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["skill_bundled"])
+
+        restored = self.workspace / "restored-clean"
+        self.run_script("restore.py", "--source", extracted, "--workspace", restored)
+        skill_cli = restored / "save-mode-skill" / "scripts" / "save-mode"
+        self.assertTrue(skill_cli.is_file())
+        for doc in ("START-HERE.md", "RESTORE.md"):
+            text = (restored / "assistant" / "backup-info" / doc).read_text(encoding="utf-8")
+            self.assertIn("恢复后如何继续使用存档模式", text)
+            self.assertIn("hooks upgrade", text)
+
+        proc = subprocess.run([sys.executable, "-I", str(skill_cli), "--workspace", str(restored), "resume"],
+                              text=True, encoding="utf-8", capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Handoff", proc.stdout)
+        doctor = subprocess.run([sys.executable, "-I", str(skill_cli), "--workspace", str(restored), "doctor"],
+                                text=True, encoding="utf-8", capture_output=True, timeout=30)
+        self.assertEqual(doctor.returncode, 0, doctor.stderr + doctor.stdout)
+
+        custom_skill = self.workspace / "custom-skill-target"
+        restored2 = self.workspace / "restored-two"
+        self.run_script("restore.py", "--source", extracted, "--workspace", restored2,
+                        "--skill-dir", custom_skill)
+        self.assertTrue((custom_skill / "SKILL.md").is_file())
+
+    def test_installer_force_update_refreshes_manifest_and_keeps_user_files(self):
+        target = self.workspace / "skills" / "save-mode"
+        self.run_script("install.py", "--source", HERE.parent, "--target", target)
+        # 模拟旧安装文件已被改动或版本落后
+        (target / "scripts" / "session-start-pointer.py").write_text("# stale modified copy\n", encoding="utf-8")
+        claude = self.workspace / "CLAUDE.md"
+        claude.write_text("# user private rules\n", encoding="utf-8")
+        custom_hooks = self.workspace / "hooks"
+        custom_hooks.mkdir(exist_ok=True)
+        (custom_hooks / "priv-guard.py").write_text("# keep my guard\n", encoding="utf-8")
+
+        self.run_script("install.py", "--source", HERE.parent, "--target", target, "--force")
+        # 运行已安装副本里的 doctor，验证 target 自身清单哈希完全匹配
+        doc = subprocess.run([sys.executable, "-I", str(target / "scripts" / "doctor.py"),
+                              "--workspace", str(self.workspace), "--json"],
+                             text=True, encoding="utf-8", capture_output=True, timeout=30)
+        self.assertEqual(doc.returncode, 0, doc.stderr + doc.stdout)
+        report = json.loads(doc.stdout)
+        self.assertEqual(report["info"]["missing"], [])
+        self.assertEqual(report["info"]["modified"], [])
+        self.assertEqual(claude.read_text(encoding="utf-8"), "# user private rules\n")
+        self.assertEqual((custom_hooks / "priv-guard.py").read_text(encoding="utf-8"), "# keep my guard\n")
+        self.assertEqual((target / "scripts" / "session-start-pointer.py").read_bytes(),
+                         (HERE / "session-start-pointer.py").read_bytes())
+        self.assertTrue(list((target.parent / "save-mode-install-backups").glob("save-mode-skill-*.tar.gz")))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

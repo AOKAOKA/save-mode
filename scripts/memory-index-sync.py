@@ -36,6 +36,7 @@ COLD_HEADER = (
     "> `MEMORY.md` 只保留热记忆；这里保留其余条目。\n"
     "> 检索：`python3 -I hooks/memory-find.py --shared <关键词>`。\n\n"
 )
+HOT_HEADER = "# 热记忆\n\n"
 
 
 def main() -> int:
@@ -54,22 +55,36 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
-    memory_dir = (args.memory_dir or default_memory_dir(workspace_root(args.workspace))).resolve()
+    raw_memory_dir = (args.memory_dir.expanduser() if args.memory_dir
+                      else default_memory_dir(workspace_root(args.workspace)))
+    if raw_memory_dir.is_symlink():
+        print(f"memory-index-sync: 拒绝符号链接记忆目录：{raw_memory_dir}", file=sys.stderr)
+        return 1
+    memory_dir = raw_memory_dir.resolve()
+    for index_name in INDEX_NAMES:
+        candidate = memory_dir / index_name
+        if candidate.is_symlink():
+            print(f"memory-index-sync: 拒绝符号链接索引：{candidate}", file=sys.stderr)
+            return 1
     target = args.target
     if target == "auto":
         target = "cold" if (memory_dir / COLD_INDEX_NAME).is_file() else "hot"
     if args.index:
-        index = args.index.resolve()
+        raw_index = args.index.expanduser()
+        if raw_index.is_symlink():
+            print(f"memory-index-sync: 拒绝符号链接索引：{raw_index}", file=sys.stderr)
+            return 1
+        index = raw_index.resolve()
     else:
-        index = (memory_dir / (INDEX_NAME if target == "hot" else COLD_INDEX_NAME)).resolve()
+        index = memory_dir / (INDEX_NAME if target == "hot" else COLD_INDEX_NAME)
     creating = not index.is_file()
-    if creating and (args.index or target == "hot"):
+    if creating and args.index:
         print(f"memory-index-sync: index not found: {index}", file=sys.stderr)
         return 1
 
     with nullcontext() if args.dry_run else lock(index.parent / ".memory-index.lock"):
         if creating:
-            index_text = "" if args.dry_run else COLD_HEADER
+            index_text = "" if args.dry_run else (COLD_HEADER if target == "cold" else HOT_HEADER)
         else:
             index_text = index.read_bytes().decode("utf-8")
         dropped: list[str] = []

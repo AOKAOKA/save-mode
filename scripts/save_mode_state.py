@@ -4,8 +4,9 @@ import contextlib
 import json
 import os
 import tempfile
-import time
 from pathlib import Path
+
+from save_mode_install_lock import install_lock
 
 
 def workspace_root(value=None):
@@ -23,26 +24,9 @@ def private_dir(path):
 
 @contextlib.contextmanager
 def lock(path, timeout=2):
-    # Do not silently run concurrent writers without a lock on unsupported hosts.
-    try:
-        import fcntl
-    except ImportError as exc:
-        raise OSError("Save Mode locking needs a POSIX host (or WSL)") from exc
-    private_dir(path.parent)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Save Mode state busy: {path}") from None
-                time.sleep(0.025)
+    """Cross-platform exclusive lock shared with install/uninstall."""
+    with install_lock(Path(path), timeout=timeout):
         yield
-    finally:
-        os.close(fd)
 
 
 def replace_bytes(path, data, *, durable=False, recheck=None):

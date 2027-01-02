@@ -163,13 +163,17 @@ def main():
         if not (transcript and isinstance(session, str) and session and handoff.is_file()):
             return 0
         user, following = current_turn(transcript)
-        if user is None or not user.get("uuid"):
+        if user is None:
             return 0  # No confirmed turn boundary; avoid a false reminder.
-        resume = is_continuation(text_of(user["message"].get("content")))
+        prompt_text = text_of(user["message"].get("content"))
+        turn_id = user.get("uuid")
+        if not isinstance(turn_id, str) or not turn_id:
+            turn_id = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+        resume = is_continuation(prompt_text)
         read, written = evidence(following, handoff, Path(event.get("cwd") or workspace))
         if not (resume or read or written):
             return 0
-        turn = hashlib.sha256(f"{session}\0{user['uuid']}".encode()).hexdigest()
+        turn = hashlib.sha256(f"{session}\0{turn_id}".encode()).hexdigest()
         log = (args.state_dir or workspace / "assistant" / ".hooks") / "protocol" / "checks.jsonl"
         if record_check(log, session, turn, resume=resume, read=read, writeback=written,
                         stop_active=event.get("stop_hook_active")):

@@ -1,92 +1,168 @@
-# Save Mode
-
-Keep your AI assistant's state across sessions.
-
-**Sessions are scratch paper; the workspace is the save file. Swap sessions, keep the state.**
+# Save Mode 2.0 Skill
 
 [简体中文](README.md) | English
 
----
+An installable skill for cross-session state: current focus, todos, long-term memory, and encrypted backups in plain Markdown.
 
-## What it is
+**Sessions are scratch paper; the workspace is the save file.**
 
-Large context windows have hard limits, and automatic summarization is lossy. Long sessions also get more expensive and dilute attention.
+## Install as a skill
 
-Save Mode does not try to make one session infinite. It moves cross-session state into plain files:
-
-- **Rules file** — tells the assistant to read the handoff when resuming work and write back when a stage is done;
-- **Handoff** — current focus, work in progress, recent decisions, todos, pitfalls, pointers;
-- **Memory** — one fact per file, one line per entry in an index;
-- **Persona card** — the body belongs to you; the AI may only append patches.
-
-Everything is plain text. No plugin required. Copy the directory to another machine or client and it still works.
-
-## Quick start
+Claude Code:
 
 ```bash
-# 1. Copy the template into your workspace
-cp -r templates/. /path/to/your/workspace/
-
-# 2. Open CLAUDE.md and adjust the start/end rules
-
-# 3. Start a new session and say "continue"
+python3 scripts/install.py --source . --target ~/.claude/skills/save-mode
 ```
 
-The minimal version only needs `CLAUDE.md` + `assistant/HANDOFF.md`. Full steps: [docs/guide.md](docs/guide.md) (Chinese).
+Windows:
+
+```powershell
+python scripts\install.py --source . --target "$env:USERPROFILE\.claude\skills\save-mode"
+```
+
+The installer creates `INSTALL-MANIFEST.json` for safe uninstall and workspace-setting restoration.
+
+Then use:
+
+```text
+/save-mode resume
+/save-mode save Finished login; next: API integration
+/save-mode memory --name project-state --description Current project state --body Confirmed fact
+/save-mode review
+/save-mode doctor
+/save-mode maintain
+/save-mode backup --quick
+/save-mode backup
+/save-mode restore
+```
+
+Other Agent Skills clients can install the same directory layout. Clients without skill support can still run the scripts under `scripts/` directly.
+
+Already using an older Save Mode setup? After installing the skill, upgrade workspace hooks directly (dry-run by default, lossless rollback available); see [docs/migration.md](docs/migration.md) (Chinese):
+
+```bash
+python3 -I scripts/save-mode --workspace . hooks status
+python3 -I scripts/save-mode --workspace . hooks upgrade
+python3 -I scripts/save-mode --workspace . hooks upgrade --yes
+python3 -I scripts/save-mode --workspace . hooks rollback --yes   # restores pre-upgrade scripts and settings
+```
+
+Custom hooks and files stay untouched; no database migration or deletion is required.
+
+## Updating an existing installation (manual or AI-assisted)
+
+Always update through the installer — never `cp` over an installed skill directory, because stale hashes in `INSTALL-MANIFEST.json` will block safe uninstall:
+
+```bash
+python3 -I scripts/install.py --source <new-repo-dir> --target ~/.claude/skills/save-mode --force
+python3 -I ~/.claude/skills/save-mode/scripts/save-mode --workspace <workspace> doctor
+```
+
+The installer backs up the previous skill into `save-mode-install-backups/`, swaps transactionally, and regenerates the manifest without touching `CLAUDE.md` or memory. To also update workspace hooks, preview with `save-mode --workspace <workspace> hooks upgrade` and run with `--yes` (`hooks rollback --yes` restores the previous state).
+
+**Hand the repo to an AI:** give it this repository URL or local directory plus this prompt:
+
+> Follow the section "更新现有安装（给 AI 的固定流程）" in `SKILL.md` to update the installed Save Mode skill and current workspace hooks. Use `install.py` and `save-mode hooks` scripts only — do not `cp` over files, and do not change my `CLAUDE.md`, custom hooks, or memories. Run `doctor` and `selftest.py` afterwards and report evidence and rollback paths.
+
+## What it solves
+
+Language models have limited context and lossy summarization. Save Mode externalizes state into files:
+
+- `assistant/HANDOFF.md`: current focus, todos, pointers;
+- `assistant/SAVE-MODE.md`: lightweight workflow;
+- `memory/`: one fact per file;
+- `backups/`: restorable encrypted backups.
+
+Version 2.0 separates state continuity from delivery ceremony: casual chats do not require reading or writing the handoff or running a full audit.
 
 ## Structure
 
 ```text
 save-mode/
-├── README.md
-├── README.en.md
-├── LICENSE
-├── docs/
-│   ├── guide.md          # full implementation guide (Chinese)
-│   └── reliability.md    # versioned handoffs and optional hooks (Chinese)
-├── templates/            # copy-ready skeleton
+├── SKILL.md
+├── VERSION
+├── CHANGELOG.md
+├── references/
+│   ├── workflow.md
+│   └── format.md
+├── scripts/
+│   ├── save-mode-checkpoint.py
+│   ├── session-start-pointer.py
+│   ├── handoff-store.py
+│   ├── save-mode-maintenance.py
+│   ├── backup.py
+│   ├── restore.py
+│   ├── selftest.py
+│   └── …
+├── templates/
 │   ├── CLAUDE.md
-│   ├── assistant/
-│   │   ├── HANDOFF.md
-│   │   ├── HANDOFF-archive.md
-│   │   └── persona.md
-│   └── memory/
-│       ├── MEMORY.md
-│       ├── MEMORY-INDEX.md
-│       └── example.md
-└── hooks/                # optional automation
-    ├── settings.example.json
-    ├── handoff-store.py
-    ├── handoff-archive.py
-    ├── handoff-prune.py
-    ├── memory-index-trim.py
-    ├── save-mode-maintenance.py
-    ├── memory-find.py
-    ├── selftest.py
-    └── …
+│   └── assistant/
+│       ├── SAVE-MODE.md
+│       ├── HANDOFF.md
+│       ├── HANDOFF-archive.md
+│       └── persona.md
+├── docs/
+│   ├── guide.md
+│   └── reliability.md
+└── hooks/
+    └── README.md          # legacy hooks compatibility note
 ```
 
-## Hooks (optional)
+## Clients without hooks
 
-For Claude Code, copy the entire `hooks/` directory into your workspace and merge the [example settings](hooks/settings.example.json) into the workspace's `.claude/settings.local.json` or `.claude/settings.json`. The scripts use only the Python 3.10+ standard library (session search also needs SQLite >= 3.34 with FTS5 trigram); concurrent writes require POSIX file locks (Linux, macOS, Android, or WSL; native Windows hooks are not supported—use WSL). Examples use `python3`; substitute `python` if needed. The basic workflow still works without hooks.
+The skill does not require hooks. Any client that can read files or run commands can:
 
-- **Read on demand:** startup emits one path, not the handoff body. An explicit request to resume without a confirmed read gets one nonblocking reminder.
-- **Versioned saves:** compare the expected revision, back up the previous contents, then atomically replace the handoff under one lock. On conflict, reread and merge before saving again.
-- **Hot/cold memory:** keep `MEMORY.md` to always-on rules and current work; move the rest to a non-injected `MEMORY-INDEX.md` and search it on demand.
-- **Scoped memory:** search the selected project's index by keyword. Index lint separates structural errors from advisory length and age warnings.
-- **Session search:** an optional FTS5 trigram index (SQLite >= 3.34) over Claude JSONL to recover past commands, errors, and decisions, with `--stats` index health and `--any` keyword matching. Off by default.
-- **Session previews:** short-lived previews are opt-in; the example does not collect conversation excerpts.
-- **Routine maintenance:** one command checks handoff headroom, old store versions, memory lint, index gaps, session index (when enabled), pending previews, and backup age. Optionally archive dated entries with `--archive` or call your own backup script with `--backup`.
+1. Put `templates/START-HERE.md` in the workspace or custom instructions;
+2. Use the `scripts/save-mode` CLI;
+3. Without command execution, read and write Markdown directly.
 
-See the [setup and usage guide](docs/reliability.md) (Chinese) for save/restore commands, memory scopes, and preview retention. Start a new session to check for a `[Save Mode]` path hint. If your client disables project hooks, you can still read the handoff and run the save command manually. Run `python3 -I hooks/selftest.py` for offline regression tests.
+Automatic memory is driven by client instructions at the end of meaningful work, not by a SessionEnd hook.
 
-## Maintenance
+## Safe uninstall
 
-- Run `python3 -I hooks/save-mode-maintenance.py` for headroom, backups, memory lint, index drift, session index, and previews in one pass;
-- Keep the handoff under 120 lines / 12,000 bytes (~12KB); move old entries to the archive;
-- Keep each memory-index line to one sentence; keep hot memory under 3000 characters and merge or delete stale entries;
-- Without versioned saves, let only one session write the handoff at a time. When using the store, route all handoff writes through it;
-- Persona card: append patches only; ask before editing the body.
+```bash
+# Inspect only
+python3 scripts/save-mode --workspace . uninstall
+
+# Remove the skill directory
+python3 scripts/save-mode --workspace . uninstall --yes
+```
+
+Dry-run is the default. The uninstaller backs up the skill first and removes only the skill directory; workspace files, memory, HANDOFF, backups, and configuration are untouched. `__pycache__` and similar generated files do not block uninstall. If `--apply-workspace` was used, the previous rule files are restored; later user edits are kept unless `--force-restore-workspace` is passed. Modified skill files require `--force`. Optional `--remove-workspace-hooks` removes only hooks whose hashes exactly match the install manifest.
+
+## Optional hooks
+
+The skill does not require hooks. For automatic focus summaries, pre-edit backups, and session previews:
+
+1. Copy `scripts/*.py` into the workspace `hooks/`;
+2. Merge `scripts/settings.example.json` into workspace settings;
+3. Rewrite command paths for the current machine.
+
+Scripts use only the Python 3.10+ standard library. Install, uninstall, and state writes use a cross-platform lock, so Linux, macOS, Android, and native Windows are supported.
+
+## Audit levels
+
+| Level | Scenario | Requirement |
+|---|---|---|
+| L0 | Chat, discussion | No tests, no mandatory save |
+| L1 | Docs, reports | Read-back checks |
+| L2 | Code, configuration | Relevant tests |
+| L3 | Skill, hooks, release, deploy | Self-test + memory lint + JSON validation + backup |
+
+## Maintenance and backup
+
+```bash
+python3 -I scripts/save-mode-maintenance.py --workspace <workspace> --archive
+python3 -I scripts/backup.py --workspace <workspace>
+python3 -I scripts/restore.py --source <backup-dir> --workspace <new-workspace>
+```
+
+Backups are local AES-256 encrypted `.7z` files by default; nothing is uploaded and the passphrase is stored separately. Each backup bundles a compact skill copy (`skill-bundle/`) restored to `<workspace>/save-mode-skill/` by default (`--skill-dir` supported), so a fresh machine without the skill installed can still run Save Mode immediately. In-archive `START-HERE.md` and `RESTORE.md` explain three continuation paths: bundled skill CLI, workspace hooks only, and pure chat without commands. Custom output directories are supported:
+
+```bash
+python3 -I scripts/save-mode --workspace <workspace> backup \
+  --out /path/to/backups --passphrase-dir /path/to/private-passphrases
+```
 
 ## License
 

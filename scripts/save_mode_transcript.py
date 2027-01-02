@@ -1,5 +1,6 @@
 """Bounded, read-only view of the latest actual user turn in Claude JSONL."""
 
+import hashlib
 import json
 import os
 import re
@@ -55,7 +56,8 @@ def current_turn(path):
     path = Path(path)
     user, following = None, []
     prompt_text, prompt_following = None, []
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    prompt_id = None
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
@@ -67,8 +69,12 @@ def current_turn(path):
             discard_prefix = stream.read(1) != b"\n"
         data = stream.read(TAIL_BYTES)
     if discard_prefix:
-        data = data.partition(b"\n")[2]
+        skipped, sep, data = data.partition(b"\n")
+        offset += len(skipped) + len(sep)
+    line_start = 0
     for raw in data.split(b"\n"):
+        line_offset = offset + line_start
+        line_start += len(raw) + 1
         try:
             row = json.loads(raw)
         except (UnicodeError, ValueError):
@@ -79,16 +85,17 @@ def current_turn(path):
         if kind == "last-prompt":
             # Some hosts (ccc) record the actual user prompt as a last-prompt
             # row; tool output can push the primary user row out of the tail.
-            if prompt_text is None:
-                value = row.get("lastPrompt")
-                if isinstance(value, str) and value.strip():
-                    prompt_text = value
-                    prompt_following = []
+            value = row.get("lastPrompt")
+            if isinstance(value, str) and value.strip():
+                prompt_text = value
+                prompt_following = []
+                row_id = row.get("uuid") or row.get("timestamp") or f"{line_offset}:{hashlib.sha256(raw).hexdigest()}"
+                prompt_id = f"last-prompt:{row_id}"
             continue
         if kind == "system" and row.get("subtype") == "compact_boundary":
             # Old reads might have been removed from the active context.
             user, following = None, []
-            prompt_text, prompt_following = None, []
+            prompt_text, prompt_following, prompt_id = None, [], None
             continue
         if kind not in {"assistant", "user"}:
             continue
@@ -101,6 +108,7 @@ def current_turn(path):
     if user is None and prompt_text is not None:
         user = {
             "type": "user",
+            "uuid": prompt_id,
             "message": {"role": "user", "content": [{"type": "text", "text": prompt_text}]},
         }
         following = prompt_following

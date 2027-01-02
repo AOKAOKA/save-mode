@@ -7,7 +7,7 @@ REDACTIONS = (
                 r"(?:-----END [^\n-]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.DOTALL),
      "[REDACTED]"),
     (re.compile(r"(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)((?:\b[\w-]*?(?:api[_-]?key|token|secret|password|passwd)\b"
+    (re.compile(r"(?i)((?:\b[\w-]*(?:api[_-]?key|token|secret|password|passwd)[\w-]*\b"
                 r"|\b(?:authorization|x-api-key)\b"
                 r"|密钥|口令|密码|令牌)[\"']?\s*[:=：]\s*)"
                 r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;]+)"), r"\1[REDACTED]"),

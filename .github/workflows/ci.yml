@@ -23,11 +23,20 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: 语法检查
-        run: python -m py_compile hooks/*.py
+        run: python -m py_compile scripts/*.py scripts/save-mode
 
-      - name: 模板完整性
+      - name: 技能与模板完整性
         run: |
+          test -f SKILL.md
+          test -f VERSION
+          test -f CHANGELOG.md
+          test -f references/workflow.md
+          test -f references/format.md
+          test -f docs/migration.md
           test -f templates/CLAUDE.md
+          test -f templates/AGENTS.md
+          test -f templates/START-HERE.md
+          test -f templates/assistant/SAVE-MODE.md
           test -f templates/assistant/HANDOFF.md
           test -f templates/assistant/HANDOFF-archive.md
           test -f templates/assistant/persona.md
@@ -38,12 +47,49 @@ jobs:
       - name: 注入脚本冒烟测试
         run: |
           printf '# test\n\nhello handoff\n' > /tmp/handoff.md
-          python hooks/handoff-inject.py --file /tmp/handoff.md --max-lines 120 --max-bytes 12000 | grep -q 'hello handoff'
+          python scripts/handoff-inject.py --file /tmp/handoff.md --max-lines 120 --max-bytes 12000 | grep -q 'hello handoff'
 
       - name: 模板记忆检查
         run: |
-          python -I hooks/memory-lint.py --workspace templates --memory-dir templates/memory --strict
-          python -I hooks/memory-index-sync.py --workspace templates --memory-dir templates/memory --dry-run
+          python -I scripts/memory-lint.py --workspace templates --memory-dir templates/memory --strict
+          python -I scripts/memory-index-sync.py --workspace templates --memory-dir templates/memory --dry-run
 
       - name: 钩子回归
-        run: python -I hooks/selftest.py
+        run: python -I scripts/selftest.py
+
+  windows-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Windows 原生安装使用卸载
+        shell: pwsh
+        run: |
+          $skill = Join-Path $env:RUNNER_TEMP "save-mode"
+          $workspace = Join-Path $env:RUNNER_TEMP "save-mode-workspace"
+          New-Item -ItemType Directory -Force "$workspace\assistant", "$workspace\memory" | Out-Null
+          Set-Content -Path "$workspace\assistant\HANDOFF.md" -Value "# Handoff`n- Windows smoke`n" -Encoding utf8
+          Set-Content -Path "$workspace\memory\MEMORY.md" -Value "# Memory`n" -Encoding utf8
+          python scripts/install.py --source . --target $skill
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace memory --name windows-smoke --description "Windows 冒烟" --body "原生 Windows CLI 可写记忆。"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$workspace\memory\windows-smoke.md")) { exit 1 }
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace save "Windows save smoke"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace maintain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace hooks status --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace hooks upgrade --yes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace hooks rollback --yes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$skill\scripts\save-mode.cmd" --workspace $workspace uninstall --yes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path $skill) { exit 1 }

@@ -11,12 +11,12 @@ ENTRY = re.compile(r"^\s*[-+*]\s+\[([^\]\n]+)\]\(([^)\n]+)\)(.*)$")
 LOCAL_FILE = re.compile(r"[^/\\:#()<>\x00-\x1f]+\.md")
 
 
-def default_memory_dir(workspace):
-    local = workspace / "memory"
-    if (local / INDEX_NAME).is_file():
-        return local
+def default_memory_dir(workspace, config_dir=None):
+    for local in (workspace / "memory", workspace / "assistant" / "memory"):
+        if local.is_dir():
+            return local
     slug = re.sub(r"[^a-zA-Z0-9-]", "-", str(workspace))
-    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
+    config = Path(config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").expanduser()
     return config / "projects" / slug / "memory"
 
 
@@ -41,11 +41,21 @@ def frontmatter(text):
     if not lines or lines[0].strip() != "---":
         return {}
     result = {}
+    section = None
     for line in lines[1:]:
         if line.strip() == "---":
             return result
-        if not line or line[0].isspace() or ":" not in line:
+        if not line or line[0].isspace() and ":" not in line:
+            continue
+        if line[0].isspace():
+            if section and ":" in line:
+                key, value = line.strip().split(":", 1)
+                result[f"{section}.{key.strip()}"] = value.strip().strip('"\'').strip()
+            continue
+        if ":" not in line:
             continue
         key, value = line.split(":", 1)
-        result[key.strip()] = value.strip().strip('"\'').strip()
+        key = key.strip()
+        result[key] = value.strip().strip('"\'').strip()
+        section = key if not value.strip() else None
     return {}  # Missing closing delimiter.

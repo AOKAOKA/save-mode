@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print one handoff pointer, without injecting the file or choosing a project."""
+"""Print a compact current-focus summary and the full handoff path."""
 
 import argparse
 import json
@@ -29,23 +29,49 @@ def backup_reminder(workspace: Path) -> str:
     except OSError:
         pass
     candidates.append(workspace / "backups")
+    candidates.append(workspace / "backups" / "full")
+    latest = None
     for directory in candidates:
         try:
             if not directory.is_dir():
                 continue
-            files = [p for pattern in ("*.tar.gz", "*.tgz")
+            files = [p for pattern in ("*.tar.gz", "*.tgz", "*.7z")
                      for p in directory.glob(pattern) if p.is_file()]
         except OSError:
             continue
-        if not files:
-            continue
-        latest = max(files, key=lambda p: p.stat().st_mtime)
-        age = time.time() - latest.stat().st_mtime
-        if age > BACKUP_WARN_DAYS * 86400:
-            return (f"[Save Mode] 备份已 {int(age // 86400)} 天未更新（{latest.name}）："
-                    "可运行 hooks/save-mode-maintenance.py --backup 重新生成")
+        for path in files:
+            if latest is None or path.stat().st_mtime > latest.stat().st_mtime:
+                latest = path
+    if latest is None:
         return ""
+    age = time.time() - latest.stat().st_mtime
+    if age > BACKUP_WARN_DAYS * 86400:
+        return (f"[Save Mode] 备份已 {int(age // 86400)} 天未更新（{latest.name}）："
+                "可运行 hooks/save-mode-maintenance.py --backup 或你的备份脚本重新生成")
     return ""
+
+
+def focus_summary(handoff: Path, limit: int = 3) -> list[str]:
+    try:
+        text = handoff.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip().startswith("## 当前焦点")), None)
+    if start is None:
+        start = next((i for i, line in enumerate(lines) if line.strip().startswith("## 当前主线")), None)
+    if start is None:
+        return []
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+    entries = []
+    for line in lines[start + 1:end]:
+        if line.startswith("- "):
+            entry = line[2:].strip()
+            if entry:
+                entries.append(entry if len(entry) <= 220 else entry[:219] + "…")
+        if len(entries) >= limit:
+            break
+    return entries
 
 
 def should_show(state, session, source):
@@ -77,7 +103,14 @@ def main():
         handoff = (args.handoff or workspace / "assistant" / "HANDOFF.md").resolve()
         state_dir = args.state_dir or workspace / "assistant" / ".hooks"
         if handoff.is_file() and should_show(state_dir / "pointer-sessions.json", event.get("session_id"), event.get("source")):
-            print(f"[Save Mode] {handoff} — 续接时读取 / Read when resuming work.")
+            focus = focus_summary(handoff)
+            if focus:
+                print("[Save Mode] 当前焦点：")
+                for entry in focus:
+                    print(f"- {entry}")
+                print(f"完整交接条：{handoff}（续接时读取）")
+            else:
+                print(f"[Save Mode] {handoff} — 续接时读取 / Read when resuming work.")
             reminder = backup_reminder(workspace)
             if reminder:
                 print(reminder)

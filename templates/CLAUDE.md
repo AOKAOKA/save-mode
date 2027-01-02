@@ -1,26 +1,27 @@
 # 工作区规则
 
-## 开场
-1. 当前请求优先。明确续接或确实缺前情时，才读 `assistant/HANDOFF.md`；收到路径提示不代表要接续上次项目。
-2. 需要项目背景时，按本轮任务选择范围，再读命中条目。先看热记忆 `memory/MEMORY.md`；更旧的事实用 `python3 -I hooks/memory-find.py --shared <关键词>` 搜冷索引。
+本目录是长期工作区。会话是草稿纸，文件是档案柜。
+
+## 核心约定
+
+- 当前请求优先；明确续接或确实缺前情时，才读 `assistant/HANDOFF.md`。
+- 说「已完成 / 已通过 / 已修复」必须附真实依据；没有依据就写「未验证」。
+- 失败、跳过、部分完成单独列出，不混进成功项。
+- 改文件前先读目标；写入、部署、删除、改配置前，先说明步骤、风险和可逆性并征得同意。
+- 同一问题重试超过 2 次就停下，报告卡点。
 
 ## 记忆
-- 热记忆 `memory/MEMORY.md`（建议 ≤3000 字，每会话注入）：只放常驻规则、当前主线、跨任务偏好。
-- 冷索引 `memory/MEMORY-INDEX.md`（不自动注入）：保留其余条目。新记忆默认由 `python3 -I hooks/memory-index-sync.py` 追加到冷索引；只有确实每次都要知道的事实才手动加到热记忆。
-- 长期记忆只记录确认过的事实（一文件一事实）；只存有出处的事实，一次性请求不写成长期偏好；相关记忆用 `[[name]]` 链接，不复制。
-- `pinned: true` 的记忆不参与 stale 提醒，也不自动删除。
 
-## 会话检索（可选）
-- 索引：`python3 -I hooks/session-index.py`（默认写到 `assistant/.hooks/sessions.db`，增量；`--rebuild` 重建）。
-- 查询：`python3 -I hooks/session-search.py <关键词>`，支持 `--session`、`--role`、`--after/--before`、`--context`、`--json`、`--sessions`、`--prefer-text`。
-- 索引只读 jsonl，落库前脱敏；库权限 0600，不放进共享目录、备份或仓库。
+- 只存有出处、跨会话有用的事实；一文件一事实，不收一次性请求或未解决失败。
+- 重要工作结束前自动判断是否有长期事实；有则主动写入记忆，不等用户说「记住」。密钥、口令、私钥、令牌不写入记忆。
+- 热记忆 `memory/MEMORY.md` 只放常驻规则、当前主线和跨任务偏好；细节放具体记忆文件或报告。
+- 需要旧事实时用 `python3 -I hooks/memory-find.py --shared <关键词>` 搜索，再按需读文件。
 
-## 收尾
-- 阶段完成就更新 `assistant/HANDOFF.md`。启用了版本化存档时，先运行 `python3 -I hooks/handoff-store.py read`，用返回的正文和版本号编辑独立草稿，再用 `save --expect <版本> --from <草稿>`。遇到版本冲突先重读合并，不直接覆盖交接条。
-- 长期记忆只记录确认过的事实（一文件一事实）；新记忆默认进冷索引，只有确实每次都要知道的才手动加到 `memory/MEMORY.md`。不自动把会话预览转成记忆。
-- 只有大事才写 `assistant/journal/YYYY-MM-DD.md`。
+## 存档模式 2.0
 
-## 原则
-- 只记结论、决定、下一步，不抄对话原文。
-- `HANDOFF.md` 控制在 120 行 / 12,000 字节（约 12KB） 以内；每条主线控制在 1–2 行 / ≤500 字节，细节放报告或记忆并给路径；旧内容移到 `assistant/HANDOFF-archive.md`。
-- 人格卡（`assistant/persona.md`）只追加补丁，改正文要先问。
+- 详细流程在 `assistant/SAVE-MODE.md`，只在续接项目、收尾重要工作或维护存档时读取。
+- 日常会话不强制读完整 HANDOFF、不强制跑全量审计、不强制写交接条。
+- 开场只看 SessionStart 注入的当前焦点；需要接续某个项目时再读 `assistant/HANDOFF.md`。
+- 重要状态变化时说一句「存档」，由 save-mode 技能处理；未安装技能时，可在工作区 `hooks/` 中运行 `save-mode-checkpoint.py`。
+- 也可以直接编辑 HANDOFF；启用钩子时会在编辑前自动备份。
+- 状态跟着文件走，不跟着会话走。

@@ -1,0 +1,34 @@
+# Changelog
+
+## 1.7.2
+
+- 新增 `save-mode hooks status / upgrade / rollback`：旧存档模式用户装上技能后可直接一键升级工作区钩子，无需手动复制脚本或手改配置。
+- `hooks upgrade` 默认只预览，`--yes` 才执行；只复制运行时脚本（不搬安装/卸载/备份工具进 `hooks/`），保留自定义钩子（如 `priv-guard.py`）与 `SessionEnd` 预览，清理旧 `handoff-inject.py` / `session-start-context.py` 注册并改写旧路径为 `$CLAUDE_PROJECT_DIR`。
+- 升级前自动备份旧钩子与 settings，`hooks rollback --yes` 原样恢复；升级后二次修改过的文件默认拒绝回滚（可用 `--force`）。
+- `doctor` 在工作区有钩子脚本时提示 `hooks upgrade` 命令。
+- 备份内新增 `skill-bundle/` 精简技能副本（快速/全量均带）；`restore.py` 默认恢复到 `<workspace>/save-mode-skill/`（支持 `--skill-dir`），新电脑不预先装技能也能立即用包内 CLI 续接。
+- 备份包内 `START-HERE.md` 与 `RESTORE.md` 新增“恢复后如何继续使用存档模式”，写明技能续接、纯工作区钩子、纯聊天无命令三种方式。
+- `SKILL.md` 与中英 README 新增「更新现有安装（给 AI 的固定流程）」：明确必须走 `install.py --force`（禁止手动 `cp` 导致清单失效），不覆盖用户 `CLAUDE.md`/记忆，并提供可直接发给 AI 的更新话术。
+- 并入 `priv-guard.py` 可选回归测试；自检扩展到 75 项（无 `priv-guard` 环境 1 项跳过）。
+
+## 1.7.1
+
+- 安装器拒绝来源与目标互相包含，改为暂存后切换，工作区应用失败可回滚。
+- 恢复器严格按 manifest 白名单复制，拒绝额外文件和目标符号链接。
+- 备份记忆目录支持含空格/下划线的 canonical slug；显式 `--home` 不再回退真实用户目录。
+- 备份 CLI 新增 `--out` 与 `--passphrase-dir` 自定义路径。
+- 修复空记忆目录首次写入、嵌套 `metadata.pinned`、AWS 密钥脱敏、`memory-find --body` 脱敏和 ccc `last-prompt` 续接。
+- 安装、卸载和状态写入统一跨平台锁；卸载先预检工作区恢复，失败时回滚。
+- 备份轮转始终保护本次新包；不在进程参数中放置备份口令。
+- 自检扩展到 69 项，新增真实 7z 往返和对抗用例；CI 增加 Windows 原生冒烟。
+
+## 1.7.0
+
+- 将存档模式改造为可安装的 Save Mode 技能。
+- 新增无钩子 CLI：`resume`、`save`、`memory`、`review`、`doctor`、`maintain`、`backup`、`restore`、`uninstall`。
+- 新增自动记忆写入、敏感信息拦截、记忆整理和多记忆目录识别。
+- 新增快速备份、全量加密备份、备份轮转和恢复校验。
+- 新增安全安装/卸载：哈希清单、dry-run、删除前备份、符号链接与路径越界防护、工作区模板恢复。
+- 新增跨平台安装锁和 Windows `save-mode.cmd` 包装。
+- 新增旧存档模式迁移指南和客户端无关的 `START-HERE.md` / `AGENTS.md` 模板。
+- 自检扩展到 54 项。

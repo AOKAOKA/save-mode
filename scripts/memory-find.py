@@ -10,6 +10,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from save_mode_memory import INDEX_NAMES, default_memory_dir, index_entries
+from save_mode_redact import redact
 from save_mode_state import workspace_root
 
 PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -74,7 +75,7 @@ def search_bodies(directory, words, limit, skip=()):
                 break
         if not lineno:
             lineno, snippet = 1, " ".join(text.split())[:SNIPPET_CHARS]
-        hits.append((path, lineno, snippet))
+        hits.append((path, lineno, redact(snippet)))
     return hits
 
 
