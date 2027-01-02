@@ -433,7 +433,8 @@ def main() -> int:
     if not handoff.is_file():
         print(f"不像存档工作区（缺 assistant/HANDOFF.md）：{workspace}", file=sys.stderr)
         return 1
-    if not shutil.which("7z"):
+    seven_zip = shutil.which("7z")
+    if not seven_zip:
         print("找不到 7z", file=sys.stderr)
         return 1
 
@@ -530,8 +531,15 @@ def main() -> int:
             ]
             if skill_bundled:
                 archive_args.append("skill-bundle")
-            cmd = ["7z", "a", "-t7z", "-mhe=on", f"-mx={args.compression_level}", "-y", "-p",
-                   str(archive), *archive_args]
+            seven_args = ["a", "-t7z", "-mhe=on", f"-mx={args.compression_level}", "-y", "-p",
+                          str(archive), *archive_args]
+            if seven_zip.lower().endswith((".bat", ".cmd")):
+                # cmd.exe /c strips outer quotes; wrap the whole command line in an extra pair.
+                inner = subprocess.list2cmdline([seven_zip, *seven_args])
+                comspec = os.environ.get("COMSPEC", "cmd.exe")
+                cmd = f'{subprocess.list2cmdline([comspec])} /c "{inner}"'
+            else:
+                cmd = [seven_zip, *seven_args]
             made = run(cmd, cwd=stage, input_text=passphrase + "\n")
             if made.returncode != 0:
                 raise RuntimeError("7z 创建失败：\n" + (made.stdout + made.stderr)[-4000:])

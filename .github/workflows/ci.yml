@@ -66,6 +66,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Windows 完整自检
+        run: python -I scripts/selftest.py
+
       - name: Windows 原生安装使用卸载
         shell: pwsh
         run: |

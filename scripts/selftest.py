@@ -26,6 +26,15 @@ def write_rows(path, rows):
     path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
 
 
+def query_db(db, sql):
+    import sqlite3
+    conn = sqlite3.connect(db)
+    try:
+        return conn.execute(sql).fetchall()
+    finally:
+        conn.close()
+
+
 def read_rows(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
@@ -67,9 +76,9 @@ class SaveModeTests(unittest.TestCase):
 
     def run_script(self, script, *args, event=None, status=0):
         proc = subprocess.run(argv(script, *args), input=json.dumps(event or {}),
-                              text=True, encoding="utf-8", capture_output=True, timeout=20,
+                              text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=20,
                               cwd=self.workspace, env=self.env)
-        self.assertEqual(proc.returncode, status, proc.stderr + proc.stdout)
+        self.assertEqual(proc.returncode, status, (proc.stderr or "") + (proc.stdout or ""))
         return proc.stdout
 
     def store(self, *args, status=0):
@@ -117,7 +126,7 @@ class SaveModeTests(unittest.TestCase):
             path.write_text(f"# Handoff\nChange {i}\n", encoding="utf-8")
         writers = [subprocess.Popen(argv("handoff-store.py", "save", "--expect", old, "--from", draft),
                                     cwd=self.workspace, env=self.env, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, text=True, encoding="utf-8") for draft in drafts]
+                                    stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace") for draft in drafts]
         outcomes = []
         try:
             for writer in writers:
@@ -136,8 +145,10 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(receipt["revision"], self.revision())
         backup = Path(receipt["backup"])
         self.assertEqual(backup.read_bytes(), self.baseline)
-        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
+        if os.name != 'nt':
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
         self.assertEqual([item["version"] for item in json.loads(self.store("history"))["versions"]], [old])
         merged = self.workspace / "merged.md"
         merged.write_bytes(drafts[winner].read_bytes() + drafts[1 - winner].read_bytes().split(b"\n", 1)[1])
@@ -606,7 +617,8 @@ class SaveModeTests(unittest.TestCase):
         out = self.run_script("session-index.py", "--workspace", self.workspace,
                               "--transcript-dir", transcripts, "--db", db, "--verbose")
         self.assertIn("+3 rows", out)
-        self.assertEqual(db.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(db.stat().st_mode & 0o777, 0o600)
 
         hits = json.loads(self.run_script("session-search.py", "--workspace", self.workspace,
                                           "--db", db, "--json", "PATCHED"))
@@ -708,18 +720,22 @@ class SaveModeTests(unittest.TestCase):
         self.assertIn("清理前快照 sessions.db.pre-prune.bak", out)
         snapshot = self.state / "sessions.db.pre-prune.bak"
         self.assertTrue(snapshot.is_file())
-        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
         import sqlite3
         conn = sqlite3.connect(snapshot)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
         conn.close()
         archives = list(archive_dir.glob("*.jsonl.gz"))
         self.assertEqual(len(archives), 1)
-        self.assertEqual(archives[0].stat().st_mode & 0o777, 0o600)
-        self.assertEqual(archive_dir.stat().st_mode & 0o777, 0o700)
+        if os.name != 'nt':
+            self.assertEqual(archives[0].stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(archive_dir.stat().st_mode & 0o777, 0o700)
         manifest_path = archive_dir / "manifest.json"
         self.assertTrue(manifest_path.is_file())
-        self.assertEqual(manifest_path.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(manifest_path.stat().st_mode & 0o777, 0o600)
         import hashlib
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(len(manifest), 1)
@@ -930,7 +946,7 @@ class SaveModeTests(unittest.TestCase):
         ])
         self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
         import sqlite3
-        content = "\n".join(r[0] for r in sqlite3.connect(db).execute("SELECT content FROM messages"))
+        content = "\n".join(r[0] for r in query_db(db, "SELECT content FROM messages"))
         for secret in ("skprefixsecret123", "dbpasssecret456", "clientsecret789", "mysecretvalue",
                        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "SGVsbG8=",
                        "sk_live_abcdef123456", "ASIAIOSFODNN7EXAMPLE", "AIzaSyDaGmWKa4JsXZ123456"):
@@ -959,7 +975,7 @@ class SaveModeTests(unittest.TestCase):
         self.assertEqual(len(rewritten), len(base))
         (transcripts / "s1.jsonl").write_text(rewritten, encoding="utf-8")
         self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
-        contents = [r[0] for r in sqlite3.connect(db).execute("SELECT content FROM messages")]
+        contents = [r[0] for r in query_db(db, "SELECT content FROM messages")]
         self.assertTrue(any("BBBBB" in c for c in contents) and not any("AAAAA" in c for c in contents))
 
         # 保留前缀但改尾部 uuid 后文件变大 → 也必须重扫，不漏新行
@@ -973,11 +989,11 @@ class SaveModeTests(unittest.TestCase):
         conn.close()
 
         # 纯追加 → 不重置（原有行 id 不变）
-        ids_before = [r[0] for r in sqlite3.connect(db).execute("SELECT id FROM messages ORDER BY id")]
+        ids_before = [r[0] for r in query_db(db, "SELECT id FROM messages ORDER BY id")]
         with (transcripts / "s1.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(line("DDDDD appended only row", "u4")) + "\n")
         self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", db)
-        ids_after = [r[0] for r in sqlite3.connect(db).execute("SELECT id FROM messages ORDER BY id")]
+        ids_after = [r[0] for r in query_db(db, "SELECT id FROM messages ORDER BY id")]
         self.assertEqual(ids_before, ids_after[:len(ids_before)])
 
         # 老 schema（无指纹列）自动 ALTER 迁移，无需 --rebuild
@@ -988,7 +1004,7 @@ class SaveModeTests(unittest.TestCase):
         conn.commit()
         conn.close()
         self.run_script("session-index.py", "--transcript-dir", transcripts, "--db", legacy)
-        cols = {r[1] for r in sqlite3.connect(legacy).execute("PRAGMA table_info(files)")}
+        cols = {r[1] for r in query_db(legacy, "PRAGMA table_info(files)")}
         self.assertTrue({"inode", "head_sig", "tail_sig"} <= cols)
 
     def test_session_search_punctuation_like_and_fts_no_rescan(self):
@@ -1115,7 +1131,7 @@ class SaveModeTests(unittest.TestCase):
         archive_path = self.assistant / "HANDOFF-archive.md"
         archive_before = archive_path.read_bytes()
         proc = subprocess.run([sys.executable, "-I", "-c", code, str(HERE), str(self.workspace)],
-                              cwd=self.workspace, env=self.env, capture_output=True, text=True, timeout=20)
+                              cwd=self.workspace, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
         self.assertEqual(archive_path.read_bytes(), archive_before)
         self.assertIn("fresh fact", self.handoff.read_text(encoding="utf-8"))
@@ -1159,7 +1175,7 @@ class SaveModeTests(unittest.TestCase):
                                encoding="utf-8")
         # 此交接条超过 12,000 字节：不带 --dry-run 跑 --archive 应自动强搬腾出空间
         proc = subprocess.run(argv("save-mode-maintenance.py", "--workspace", self.workspace, "--archive"),
-                              cwd=self.workspace, env=self.env, capture_output=True, text=True, timeout=30)
+                              cwd=self.workspace, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("结果：OK", proc.stdout)
         raw = self.handoff.read_bytes()
@@ -1170,7 +1186,7 @@ class SaveModeTests(unittest.TestCase):
         before = sorted(p.name for p in store.glob("*.md"))
         proc = subprocess.run(argv("save-mode-maintenance.py", "--workspace", self.workspace,
                                   "--dry-run", "--session-index"),
-                              cwd=self.workspace, env=self.env, capture_output=True, text=True, timeout=30)
+                              cwd=self.workspace, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertEqual(sorted(p.name for p in store.glob("*.md")), before)
         self.assertFalse((self.state / "sessions.db").exists())
@@ -1306,8 +1322,10 @@ class SaveModeTests(unittest.TestCase):
         self.assertIn("会话快照：更新 1 个 jsonl", report)
         snap = snap_dir / "s1.jsonl.gz"
         self.assertTrue(snap.is_file())
-        self.assertEqual(snap.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(snap_dir.stat().st_mode & 0o777, 0o700)
+        if os.name != 'nt':
+            self.assertEqual(snap.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(snap_dir.stat().st_mode & 0o777, 0o700)
         self.assertEqual(gzip.decompress(snap.read_bytes()), source.read_bytes())
         state = json.loads((snap_dir / "snapshots.json").read_text(encoding="utf-8"))
         self.assertEqual(state["s1.jsonl"]["size"], source.stat().st_size)
@@ -1349,7 +1367,8 @@ class SaveModeTests(unittest.TestCase):
         self.assertNotIn("two words", saved["last_user"])
         self.assertNotIn("not a prompt", saved["last_user"])
         self.assertNotIn("example-token", saved["last_assistant"])
-        self.assertEqual(self.inbox.stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual(self.inbox.stat().st_mode & 0o777, 0o600)
         for log in (later, later + [message("user", "unfinished", uuid="new")], first):
             write_rows(self.transcript, log)
             self.run_script("session-end-capture.py", event=self.event)
@@ -1406,6 +1425,7 @@ class SaveModeTests(unittest.TestCase):
         self.run_script("session-end-capture.py", *flags, "--prune")
         self.assertEqual(read_rows(self.inbox), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX sh hook command syntax; Windows bridge covered by hooks smoke")
     def test_example_commands_install_with_paths_containing_spaces(self):
         installed = self.workspace / "hooks"
         shutil.copytree(HERE, installed, ignore=shutil.ignore_patterns("__pycache__"))
@@ -1421,7 +1441,7 @@ class SaveModeTests(unittest.TestCase):
             self.assertEqual(hook["type"], "command")
             proc = subprocess.run(["sh", "-c", hook["command"]], cwd=self.assistant, env=self.env,
                                   input=json.dumps({**self.event, **extra}), text=True,
-                                  encoding="utf-8", capture_output=True, timeout=20)
+                                  encoding="utf-8", errors="replace", capture_output=True, timeout=20)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             if expected is None:
                 self.assertFalse(proc.stdout.strip())
@@ -1620,19 +1640,24 @@ class SaveModeTests(unittest.TestCase):
     def test_backup_rotation_keeps_new_archive_and_hides_password_argv(self):
         bin_dir = self.workspace / "bin"
         bin_dir.mkdir()
-        fake = bin_dir / "7z"
-        fake.write_text(
-            "#!/usr/bin/env python3\n"
+        body = (
             "import json, os, sys\n"
             "from pathlib import Path\n"
             "with Path(os.environ['FAKE_7Z_LOG']).open('a', encoding='utf-8') as stream:\n"
             "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
             "if sys.argv[1] == 'a':\n"
             "    archive = next(Path(item) for item in sys.argv[2:] if item.endswith('.7z'))\n"
-            "    archive.write_bytes(b'fake')\n",
-            encoding="utf-8",
+            "    archive.write_bytes(b'fake')\n"
         )
-        os.chmod(fake, 0o700)
+        if os.name == "nt":
+            impl = bin_dir / "fake_7z_impl.py"
+            impl.write_text(body, encoding="utf-8")
+            (bin_dir / "7z.bat").write_text(
+                f'@echo off\r\n"{sys.executable}" -X utf8 "{impl}" %*\r\n', encoding="utf-8")
+        else:
+            fake = bin_dir / "7z"
+            fake.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+            os.chmod(fake, 0o700)
         log = self.workspace / "7z-argv.jsonl"
         self.env["PATH"] = str(bin_dir) + os.pathsep + self.env.get("PATH", "")
         self.env["FAKE_7Z_LOG"] = str(log)
@@ -1688,7 +1713,7 @@ class SaveModeTests(unittest.TestCase):
         passphrase = Path(receipt["passphrase_file"]).read_text(encoding="utf-8").strip()
         extracted = self.workspace / "extracted"
         proc = subprocess.run(["7z", "x", f"-p{passphrase}", str(archive), f"-o{extracted}"],
-                              text=True, encoding="utf-8", capture_output=True, timeout=60)
+                              text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         restored = self.workspace / "restored"
         self.run_script("restore.py", "--source", extracted, "--workspace", restored)
@@ -1753,10 +1778,12 @@ class SaveModeTests(unittest.TestCase):
         self.assertIn("session-start-pointer.py", hook_text)
         self.assertIn("priv-guard.py", hook_text)
         session_start_cmd = merged["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-        proc = subprocess.run(["sh", "-c", session_start_cmd], cwd=self.workspace,
+        run_cmd = (["sh", "-c", session_start_cmd] if os.name != "nt"
+                   else [sys.executable, "-I", str(hooks_dir / "session-start-pointer.py")])
+        proc = subprocess.run(run_cmd, cwd=self.workspace,
                               env={**self.env, "CLAUDE_PROJECT_DIR": str(self.workspace)},
                               input=json.dumps({"source": "startup", "session_id": "hooks-upgrade-smoke"}),
-                              text=True, encoding="utf-8", capture_output=True, timeout=20)
+                              text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(str(self.handoff), proc.stdout)
 
@@ -1871,7 +1898,7 @@ class SaveModeTests(unittest.TestCase):
         passphrase = Path(receipt["passphrase_file"]).read_text(encoding="utf-8").strip()
         extracted = self.workspace / "extracted-quick"
         proc = subprocess.run(["7z", "x", f"-p{passphrase}", str(archive), f"-o{extracted}"],
-                              text=True, encoding="utf-8", capture_output=True, timeout=60)
+                              text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         manifest = json.loads((extracted / "manifest.json").read_text(encoding="utf-8"))
         self.assertTrue(manifest["skill_bundled"])
@@ -1886,11 +1913,11 @@ class SaveModeTests(unittest.TestCase):
             self.assertIn("hooks upgrade", text)
 
         proc = subprocess.run([sys.executable, "-I", str(skill_cli), "--workspace", str(restored), "resume"],
-                              text=True, encoding="utf-8", capture_output=True, timeout=30)
+                              text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("Handoff", proc.stdout)
         doctor = subprocess.run([sys.executable, "-I", str(skill_cli), "--workspace", str(restored), "doctor"],
-                                text=True, encoding="utf-8", capture_output=True, timeout=30)
+                                text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30)
         self.assertEqual(doctor.returncode, 0, doctor.stderr + doctor.stdout)
 
         custom_skill = self.workspace / "custom-skill-target"
@@ -1914,7 +1941,7 @@ class SaveModeTests(unittest.TestCase):
         # 运行已安装副本里的 doctor，验证 target 自身清单哈希完全匹配
         doc = subprocess.run([sys.executable, "-I", str(target / "scripts" / "doctor.py"),
                               "--workspace", str(self.workspace), "--json"],
-                             text=True, encoding="utf-8", capture_output=True, timeout=30)
+                             text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30)
         self.assertEqual(doc.returncode, 0, doc.stderr + doc.stdout)
         report = json.loads(doc.stdout)
         self.assertEqual(report["info"]["missing"], [])
@@ -1928,8 +1955,6 @@ class SaveModeTests(unittest.TestCase):
     def test_windows_subprocess_encoding_static(self):
         import ast
         for script in sorted(HERE.glob("*.py")):
-            if script.name == "selftest.py":
-                continue
             tree = ast.parse(script.read_text(encoding="utf-8"))
             # 文件替换不得在打开句柄的 with 块内执行
             for node in ast.walk(tree):
@@ -1959,6 +1984,29 @@ class SaveModeTests(unittest.TestCase):
         win_new_mtime = types.SimpleNamespace(st_dev=1, st_ino=999, st_ctime_ns=9, st_mtime_ns=1001, st_size=42)
         self.assertFalse(mod.same_file(base, win_new_mtime, nt=True))
 
+    def test_cli_memory_and_review_memory_dir_passthrough(self):
+        custom = self.workspace / "custom memory dir"
+        self.run_script("save-mode", "--workspace", self.workspace, "memory",
+                        "--memory-dir", custom, "--name", "cli-dir-test", "--description", "自定义目录",
+                        "--body", "第一条正文。")
+        self.assertTrue((custom / "cli-dir-test.md").is_file())
+        # --force 覆盖与 review --memory-dir 均应透传成功
+        self.run_script("save-mode", "--workspace", self.workspace, "memory",
+                        "--memory-dir", custom, "--name", "cli-dir-test", "--description", "更新后摘要",
+                        "--body", "更新正文。", "--force")
+        out = self.run_script("save-mode", "--workspace", self.workspace, "review",
+                              "--memory-dir", custom)
+        self.assertIn("结构错误：0", out)
+
+    def test_install_lock_never_writes_into_locked_bytes(self):
+        import ast
+        tree = ast.parse((HERE / "save_mode_install_lock.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "install_lock":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "write":
+                        self.fail("install_lock must not write bytes into a byte-range locked file")
+
     def test_atomic_replace_happens_after_closing_file_handle(self):
         import ast
         tree = ast.parse((HERE / "save_mode_state.py").read_text(encoding="utf-8"))
@@ -1983,7 +2031,7 @@ class SaveModeTests(unittest.TestCase):
             )
             proc = subprocess.run(
                 [sys.executable, "-I", "-c", wrapper, str(HERE / script), *map(str, args)],
-                input=stdin_data, text=True, encoding="utf-8", capture_output=True, timeout=30,
+                input=stdin_data, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=30,
                 cwd=self.workspace, env=self.env)
             self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr or proc.stdout}")
             return proc.stdout
@@ -2001,5 +2049,8 @@ class SaveModeTests(unittest.TestCase):
         self.assertIn("[Save Mode]", out)
 
 if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
     os.umask(0o022)
     unittest.main(verbosity=2)

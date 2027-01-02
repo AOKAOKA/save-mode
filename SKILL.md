@@ -38,6 +38,7 @@ description: 自动记忆、记忆管理、跨会话续接、旧存档模式一�
 ```bash
 python3 <skill-root>/scripts/save-mode --workspace <workspace> memory \
   --name short-slug --description 一句话摘要 --type project --body 事实正文
+# 可选：--memory-dir <目录> 指定写入的记忆目录；已存在同名记忆时加 --force 覆盖
 ```
 
 不能运行命令时，按现有记忆格式直接写 Markdown，并更新索引。

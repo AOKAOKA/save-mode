@@ -10,10 +10,17 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import select
 import sys
 import time
 from pathlib import Path
+import sys as _sm_sys, os as _sm_os
+_sm_dir = _sm_os.path.dirname(_sm_os.path.abspath(__file__))
+if _sm_dir not in _sm_sys.path:
+    _sm_sys.path.insert(0, _sm_dir)
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -43,10 +50,16 @@ def read_hook_payload() -> dict:
     try:
         if sys.stdin is None or sys.stdin.isatty():
             return {}
-        ready, _, _ = select.select([sys.stdin], [], [], 0.2)
-        if not ready:
-            return {}
-        raw = sys.stdin.read()
+        if os.name == "nt":
+            # select() on Windows only works for sockets, not stdin pipes.
+            raw = (sys.stdin.buffer.read().decode("utf-8", errors="replace")
+                   if hasattr(sys.stdin, "buffer") else sys.stdin.read())
+        else:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+            if not ready:
+                return {}
+            raw = (sys.stdin.buffer.read().decode("utf-8", errors="replace")
+                   if hasattr(sys.stdin, "buffer") else sys.stdin.read())
         data = json.loads(raw) if raw.strip() else {}
         return data if isinstance(data, dict) else {}
     except Exception:

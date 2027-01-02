@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.3
+
+- Windows 真机自检修复：跨平台锁在 Windows 下不再写入被锁的第 0 字节（`os.write` 会触发 `PermissionError` 导致锁失效），改用纯 `lseek(0)` + `msvcrt.locking` 并加 `O_BINARY`。
+- 其余中文输出脚本（会话索引/搜索、handoff-archive/prune、会话预览等）统一配置 UTF-8 stdio。
+- 自检在原生 Windows 可完整运行：`run_script` 加 `errors="replace"` 避免 Windows `stderr=None` 断言崩溃；权限位断言仅限 POSIX；POSIX `sh` 命令测试在非 POSIX 跳过或用 Python 直跑替代；假 7z 在 Windows 用 `.bat` 包装。
+- 修复 `session-start-context.py` 在 Windows 用 `select` 读 stdin 管道失败导致无法排除当前会话的问题（Windows 直接读二进制 UTF-8 stdin）；`backup.py` 使用 `which` 找到的 7z 路径并正确转义 `.bat` 空格路径。
+- 修复 `save-mode memory` / `review` 未透传 `--memory-dir`（`memory` 同时补 `--force`）的问题——该问题在 DSH 电脑端到端实测中由真实 AI 模型暴露。
+- GitHub CI 的 Windows 任务加入完整 `selftest.py`（共 81 项；Windows 上跳过 2 项 POSIX 专属用例）。
+
 ## 1.7.2
 
 - 新增 `save-mode hooks status / upgrade / rollback`：旧存档模式用户装上技能后可直接一键升级工作区钩子，无需手动复制脚本或手改配置。

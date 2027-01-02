@@ -15,6 +15,12 @@ import datetime
 import json
 import sys
 from pathlib import Path
+import sys as _sm_sys, os as _sm_os
+_sm_dir = _sm_os.path.dirname(_sm_os.path.abspath(__file__))
+if _sm_dir not in _sm_sys.path:
+    _sm_sys.path.insert(0, _sm_dir)
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
