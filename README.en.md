@@ -1,10 +1,12 @@
-# Save Mode 2.0 Skill
+# Save Mode Skill
 
 [简体中文](README.md) | English
 
 An installable skill for cross-session state: current focus, todos, long-term memory, and encrypted backups in plain Markdown.
 
 **Sessions are scratch paper; the workspace is the save file.**
+
+> Current version **v1.7.5**: 104 offline regression tests, verified on Linux, C locale, native Windows, and the DSH desktop. This release hardens rollback paths and symlink handling, upgrade crash transactions, recursive-backup prevention, passphrase rotation, restore permissions and rollback, UTF-8 stdin, and the Windows launcher.
 
 ## Install as a skill
 

@@ -1,10 +1,12 @@
-# Save Mode 2.0 Skill
+# Save Mode · 记忆管家
 
 [简体中文](README.md) | [English](README.en.md)
 
 一个可安装的跨会话存档技能：用普通 Markdown 保存当前焦点、待办、长期记忆和备份，不依赖专有客户端。
 
 **会话是草稿纸，工作区是存档点；会话可换，状态不换。**
+
+> 当前版本 **v1.7.5**：104 项离线回归，Linux / C locale / Windows 原生与 DSH 桌面端实测通过。本轮重点加固了回滚路径与符号链接安全、升级崩溃事务、备份递归与口令轮换、恢复权限与回滚、UTF-8 stdin 和 Windows 启动器。
 
 ## 安装为技能
 
