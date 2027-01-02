@@ -32,15 +32,27 @@ def lock(path, timeout=2):
 def replace_bytes(path, data, *, durable=False, recheck=None):
     fd, tmp = tempfile.mkstemp(prefix=".save-mode-", dir=path.parent)
     try:
+        # Close the write handle BEFORE os.replace: Windows refuses to replace an open file.
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
             if durable:
                 os.fsync(stream.fileno())
-            if recheck:
-                recheck()
+        if recheck:
+            recheck()
+        if os.name == "nt":
+            import time
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        else:
             os.replace(tmp, path)
-            info = os.fstat(stream.fileno())
+        info = os.stat(path)
         if durable:
             # Some filesystems don't support syncing a directory.
             with contextlib.suppress(OSError):

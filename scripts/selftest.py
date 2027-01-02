@@ -1925,6 +1925,18 @@ class SaveModeTests(unittest.TestCase):
                          (HERE / "session-start-pointer.py").read_bytes())
         self.assertTrue(list((target.parent / "save-mode-install-backups").glob("save-mode-skill-*.tar.gz")))
 
+    def test_atomic_replace_happens_after_closing_file_handle(self):
+        import ast
+        tree = ast.parse((HERE / "save_mode_state.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "replace_bytes":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.With):
+                        calls = [c for c in ast.walk(sub)
+                                 if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                                 and c.func.attr in {"replace", "rename"}]
+                        self.assertEqual(calls, [], "os.replace/rename must run after the with block closes the handle")
+
     def test_chinese_output_works_under_cp1252_pipe(self):
         # 模拟 Windows 非交互 PowerShell 的 cp1252 stdout（python -I 忽略 PYTHONIOENCODING）
         def run_forced(script, args=(), stdin_data=""):
