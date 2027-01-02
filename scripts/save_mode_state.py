@@ -38,8 +38,6 @@ def replace_bytes(path, data, *, durable=False, recheck=None):
             stream.flush()
             if durable:
                 os.fsync(stream.fileno())
-            # Capture metadata from the same fstat API snapshot() uses, before closing.
-            info = os.fstat(stream.fileno())
         if recheck:
             recheck()
         if os.name == "nt":
@@ -62,7 +60,6 @@ def replace_bytes(path, data, *, durable=False, recheck=None):
                     os.fsync(directory)
                 finally:
                     os.close(directory)
-        return info
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)

@@ -96,9 +96,11 @@ def store(path, backups, expected, data):
     backup = backups / f"{seen}.md" if old is not None else None
     if backup is not None:
         replace_bytes(backup, old, durable=True)
-    info = replace_bytes(path, data, durable=True,
-                         recheck=lambda: check_expected(path, expected, snapshot(path)[0]))
-    return {"result": "saved", "revision": revision(info, data), "backup": str(backup) if backup else None}
+    replace_bytes(path, data, durable=True,
+                  recheck=lambda: check_expected(path, expected, snapshot(path)[0]))
+    # Compute revision with the exact same snapshot() used by `read`, after rename settles ctime.
+    saved_rev, _ = snapshot(path)
+    return {"result": "saved", "revision": saved_rev, "backup": str(backup) if backup else None}
 
 
 def guard(path):
