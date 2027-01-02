@@ -38,6 +38,8 @@ def replace_bytes(path, data, *, durable=False, recheck=None):
             stream.flush()
             if durable:
                 os.fsync(stream.fileno())
+            # Capture metadata from the same fstat API snapshot() uses, before closing.
+            info = os.fstat(stream.fileno())
         if recheck:
             recheck()
         if os.name == "nt":
@@ -52,7 +54,6 @@ def replace_bytes(path, data, *, durable=False, recheck=None):
                     time.sleep(0.02 * (attempt + 1))
         else:
             os.replace(tmp, path)
-        info = os.stat(path)
         if durable:
             # Some filesystems don't support syncing a directory.
             with contextlib.suppress(OSError):
