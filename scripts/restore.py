@@ -158,6 +158,9 @@ def rewrite_paths(value, old: str, new: str, counter: list[int]):
 
 def main() -> int:
     os.umask(0o077)
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path.cwd(), help="备份解压目录（默认当前目录）")
     parser.add_argument("--workspace", type=Path, required=True, help="新工作区目录")

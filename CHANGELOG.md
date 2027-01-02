@@ -9,7 +9,8 @@
 - 备份内新增 `skill-bundle/` 精简技能副本（快速/全量均带）；`restore.py` 默认恢复到 `<workspace>/save-mode-skill/`（支持 `--skill-dir`），新电脑不预先装技能也能立即用包内 CLI 续接。
 - 备份包内 `START-HERE.md` 与 `RESTORE.md` 新增“恢复后如何继续使用存档模式”，写明技能续接、纯工作区钩子、纯聊天无命令三种方式。
 - `SKILL.md` 与中英 README 新增「更新现有安装（给 AI 的固定流程）」：明确必须走 `install.py --force`（禁止手动 `cp` 导致清单失效），不覆盖用户 `CLAUDE.md`/记忆，并提供可直接发给 AI 的更新话术。
-- 并入 `priv-guard.py` 可选回归测试；自检扩展到 75 项（无 `priv-guard` 环境 1 项跳过）。
+- CI 实测修复：跨平台锁目录在 `umask 0022` 下中间层目录变为 `0755` 的问题（改为逐级 `0700` 创建）；Windows 原生 `python -I` 忽略 `PYTHONIOENCODING` 导致中文输出 `cp1252` 崩溃的问题（各脚本显式 `reconfigure` UTF-8）。
+- 并入 `priv-guard.py` 可选回归测试；自检扩展到 76 项（无 `priv-guard` 环境 1 项跳过；自检默认以 `umask 0022` 运行）。
 
 ## 1.7.1
 

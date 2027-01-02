@@ -13,6 +13,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 from save_mode_memory import default_memory_dir
 
 

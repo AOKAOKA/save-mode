@@ -1925,5 +1925,35 @@ class SaveModeTests(unittest.TestCase):
                          (HERE / "session-start-pointer.py").read_bytes())
         self.assertTrue(list((target.parent / "save-mode-install-backups").glob("save-mode-skill-*.tar.gz")))
 
+    def test_chinese_output_works_under_cp1252_pipe(self):
+        # 模拟 Windows 非交互 PowerShell 的 cp1252 stdout（python -I 忽略 PYTHONIOENCODING）
+        def run_forced(script, args=(), stdin_data=""):
+            wrapper = (
+                "import runpy, sys; "
+                "sys.stdout.reconfigure(encoding='cp1252'); "
+                "sys.stderr.reconfigure(encoding='cp1252'); "
+                "path = sys.argv[1]; sys.argv = [path] + sys.argv[2:]; "
+                "runpy.run_path(path, run_name='__main__')"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", wrapper, str(HERE / script), *map(str, args)],
+                input=stdin_data, text=True, encoding="utf-8", capture_output=True, timeout=30,
+                cwd=self.workspace, env=self.env)
+            self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr or proc.stdout}")
+            return proc.stdout
+
+        run_forced("doctor.py", ["--workspace", self.workspace])
+        run_forced("workspace-hooks.py", ["status", "--workspace", self.workspace])
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        run_forced("memory-write.py", ["--workspace", self.workspace, "--memory-dir", mem,
+                                       "--name", "utf8-ok", "--description", "中文编码",
+                                       "--body", "非 UTF-8 管道也能写。"])
+        out = run_forced("session-start-pointer.py", stdin_data=json.dumps(
+            {"source": "startup", "session_id": "utf8-pipe-check"}))
+        self.assertIn("[Save Mode]", out)
+
 if __name__ == "__main__":
+    os.umask(0o022)
     unittest.main(verbosity=2)

@@ -4,6 +4,10 @@
 import argparse
 import re
 import sys
+from pathlib import Path as _SMPath
+sys.path.insert(0, str(_SMPath(__file__).resolve().parent))
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 import unicodedata
 from pathlib import Path
 

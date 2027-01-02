@@ -15,6 +15,10 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import sys
+from pathlib import Path as _SMPath
+sys.path.insert(0, str(_SMPath(__file__).resolve().parent))
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 from pathlib import Path
 
 sys.dont_write_bytecode = True

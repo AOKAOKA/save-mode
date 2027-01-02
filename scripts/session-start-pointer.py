@@ -11,6 +11,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 from save_mode_state import lock, replace_bytes, workspace_root
 
 BACKUP_WARN_DAYS = 7

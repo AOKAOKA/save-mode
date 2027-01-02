@@ -17,6 +17,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 from save_mode_install_lock import install_lock
 
 MANIFEST = "INSTALL-MANIFEST.json"

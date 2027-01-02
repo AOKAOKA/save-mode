@@ -37,6 +37,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from save_mode_memory import default_memory_dir
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 
 SKIP_DIRS = {"__pycache__", ".git", ".pytest_cache", "node_modules", "full-backup-passphrases"}
 SKIP_SUFFIXES = {".pyc", ".pyo", ".tmp"}

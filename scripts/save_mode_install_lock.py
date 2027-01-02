@@ -8,9 +8,20 @@ import time
 from pathlib import Path
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """Create every missing level with 0700 even when host umask is 0022."""
+    try:
+        path.mkdir(mode=0o700)
+    except FileNotFoundError:
+        _ensure_private_dir(path.parent)
+        path.mkdir(mode=0o700, exist_ok=True)
+    except FileExistsError:
+        pass
+
+
 @contextlib.contextmanager
 def install_lock(path: Path, timeout: float = 5.0):
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_private_dir(path.parent)
     flags = os.O_RDWR | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW

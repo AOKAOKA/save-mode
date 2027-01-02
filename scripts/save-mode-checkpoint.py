@@ -10,6 +10,10 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path as _SMPath
+sys.path.insert(0, str(_SMPath(__file__).resolve().parent))
+from save_mode_stdio import ensure_utf8_stdio
+ensure_utf8_stdio()
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
