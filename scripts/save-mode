@@ -21,9 +21,12 @@ def run(script: str, args: list[str], *, input_text: str | None = None) -> int:
 
 def focus(workspace: Path) -> str:
     path = workspace / "assistant" / "HANDOFF.md"
-    if not path.is_file():
-        return f"HANDOFF 不存在：{path}"
-    lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        if not path.is_file():
+            return f"HANDOFF 不存在：{path}"
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"HANDOFF 无法读取（{path}）：{exc}") from exc
     start = next((i for i, line in enumerate(lines) if line.strip().startswith("## 当前焦点")), None)
     if start is None:
         return "\n".join(lines[:40])
@@ -79,7 +82,11 @@ def main() -> int:
     workspace = args.workspace.resolve()
     common = ["--workspace", str(workspace)]
     if args.command == "resume":
-        print(focus(workspace))
+        try:
+            print(focus(workspace))
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         return 0
     if args.command == "save":
         return run("save-mode-checkpoint.py", [*common, "--summary", args.summary])

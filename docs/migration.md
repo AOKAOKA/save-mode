@@ -47,6 +47,7 @@ python3 -I $SKILL/scripts/save-mode --workspace . hooks rollback --yes
 
 - 回滚前还会再给当前状态做一次安全备份。
 - 如果升级后你又改过被管理的钩子文件或 settings，默认**拒绝回滚**以免误删你的修改；确认放弃这些修改时才加 `--force`。
+- 升级使用事务清单 + 原子复制。若升级过程中进程硬崩溃，`hooks status` 会显示 `interrupted_transaction`；此时直接运行 `hooks rollback --yes` 即可从升级前备份恢复，不需要手动拼文件。
 
 ## 工作区规则模板（可选，与钩子升级独立）
 

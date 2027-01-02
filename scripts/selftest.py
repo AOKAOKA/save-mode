@@ -2142,6 +2142,275 @@ class SaveModeTests(unittest.TestCase):
             {"source": "startup", "session_id": "utf8-pipe-check"}))
         self.assertIn("[Save Mode]", out)
 
+    def test_resume_invalid_utf8_handoff_is_friendly(self):
+        self.handoff.write_bytes(b"\xffbroken")
+        proc = subprocess.run(argv("save-mode", "--workspace", self.workspace, "resume"),
+                              capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn(b"Traceback", proc.stderr)
+        self.assertEqual(self.handoff.read_bytes(), b"\xffbroken")
+
+    def test_memory_description_quotes_and_backslashes_roundtrip(self):
+        mem = self.workspace / "memory"
+        mem.mkdir()
+        (mem / "MEMORY.md").write_text("# 热记忆\n", encoding="utf-8")
+        desc = 'He said "hi" at C:\\tmp'
+        self.run_script("memory-write.py", "--workspace", self.workspace, "--memory-dir", mem,
+                        "--name", "quote", "--description", desc, "--body", "body")
+        self.assertTrue((mem / "MEMORY.md").read_text(encoding="utf-8").splitlines()[-1].endswith(desc))
+
+    def test_start_context_ignores_nonfinite_timestamps(self):
+        self.state.mkdir(parents=True)
+        write_rows(self.inbox, [{"session_id": f"other-{i}", "ts": value}
+                                for i, value in enumerate(("inf", "-inf", "nan"))])
+        proc = subprocess.run(argv("session-start-context.py", "--workspace", self.workspace),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_redaction_covers_passphrase_and_token_scheme(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("redact_test", HERE / "save_mode_redact.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        text = module.redact("passphrase=abc123\nAuthorization: Token xyz789")
+        self.assertNotIn("abc123", text)
+        self.assertNotIn("xyz789", text)
+
+    def test_hook_stdin_cp1252_chinese_path_still_backs_up(self):
+        ws = self.workspace / "中文工作区"
+        (ws / "assistant").mkdir(parents=True)
+        handoff = ws / "assistant" / "HANDOFF.md"
+        handoff.write_text("# Handoff\n", encoding="utf-8")
+        payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(handoff)},
+                              "cwd": str(ws)}, ensure_ascii=False).encode("utf-8")
+        wrapper = (
+            "import sys,runpy; sys.stdin.reconfigure(encoding='cp1252', errors='strict'); "
+            f"sys.argv={[str(HERE / 'handoff-store.py'), '--workspace', str(ws), 'guard']!r}; "
+            f"runpy.run_path({str(HERE / 'handoff-store.py')!r}, run_name='__main__')"
+        )
+        proc = subprocess.run([sys.executable, "-I", "-c", wrapper], input=payload,
+                              capture_output=True, cwd=ws, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        backups = list((ws / "assistant" / ".hooks" / "handoff-store" / "direct-edit").glob("*.md"))
+        self.assertEqual(len(backups), 1)
+
+    def test_workspace_hooks_symlink_failure_preserves_link(self):
+        hooks = self.workspace / "hooks"
+        hooks.mkdir()
+        victim = self.workspace / "victim.py"
+        victim.write_text("# victim\n", encoding="utf-8")
+        link = hooks / "session-start-pointer.py"
+        link.symlink_to(victim)
+        self.run_script("workspace-hooks.py", "upgrade", "--workspace", self.workspace, "--yes", status=1)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(victim.read_text(encoding="utf-8"), "# victim\n")
+
+    def test_workspace_hooks_rollback_refuses_symlink_target_overwrite(self):
+        hooks = self.workspace / "hooks"
+        hooks.mkdir()
+        (hooks / "session-start-pointer.py").write_text("# old pointer\n", encoding="utf-8")
+        self.run_script("workspace-hooks.py", "upgrade", "--workspace", self.workspace, "--yes")
+        victim = self.workspace / "victim.py"
+        victim.write_text("do not overwrite\n", encoding="utf-8")
+        target = hooks / "session-start-pointer.py"
+        target.unlink()
+        target.symlink_to(victim)
+        self.run_script("workspace-hooks.py", "rollback", "--workspace", self.workspace,
+                        "--yes", "--force", status=1)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "do not overwrite\n")
+
+    def test_workspace_hooks_malformed_config_has_no_traceback(self):
+        settings = self.workspace / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"hooks": {"SessionStart": ["bad"]}}), encoding="utf-8")
+        proc = subprocess.run(argv("workspace-hooks.py", "status", "--workspace", self.workspace, "--json"),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_workspace_hooks_preserves_known_script_as_custom_argument(self):
+        settings = self.workspace / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        command = "python3 -I -m custom_hook --example session-start-pointer.py"
+        settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+            {"type": "command", "command": command}]}]}}), encoding="utf-8")
+        self.run_script("workspace-hooks.py", "upgrade", "--workspace", self.workspace, "--yes")
+        self.assertIn(command, settings.read_text(encoding="utf-8"))
+
+    def test_workspace_hooks_removes_legacy_index_sync_only_from_session_start(self):
+        settings = self.workspace / ".claude" / "settings.local.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": "python3 /old/hooks/memory-index-sync.py"}]}],
+            "PostToolUse": [{"hooks": [{"type": "command", "command": "python3 /custom/memory-index-sync.py"}]}],
+        }}), encoding="utf-8")
+        self.run_script("workspace-hooks.py", "upgrade", "--workspace", self.workspace, "--yes")
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertNotIn("memory-index-sync.py", json.dumps(data["hooks"]["SessionStart"]))
+        self.assertIn("memory-index-sync.py", json.dumps(data["hooks"]["PostToolUse"]))
+
+    def test_workspace_hooks_rejects_manifest_and_meta_traversal(self):
+        import io
+        import tarfile
+        hooks = self.workspace / "hooks"
+        hooks.mkdir()
+        self.state.mkdir(parents=True)
+        claude = self.workspace / "CLAUDE.md"
+        claude.write_text("KEEP\n", encoding="utf-8")
+        backup_root = self.workspace / "backups" / "workspace-hooks"
+        backup_root.mkdir(parents=True)
+
+        def write_tar(path, meta, files=None):
+            with tarfile.open(path, "w:gz") as tar:
+                data = json.dumps(meta).encode("utf-8")
+                info = tarfile.TarInfo("meta.json"); info.size = len(data); tar.addfile(info, io.BytesIO(data))
+                for name, payload in (files or {}).items():
+                    data = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+                    info = tarfile.TarInfo(name); info.size = len(data); tar.addfile(info, io.BytesIO(data))
+
+        empty_meta = {"workspace": str(self.workspace), "label": "x", "had_manifest": False, "settings_entries": []}
+        backup = backup_root / "empty.tar.gz"; write_tar(backup, empty_meta)
+        manifest = self.state / "workspace-hooks.json"
+        manifest.write_text(json.dumps({"format": "save-mode-workspace-hooks-v1", "backup": str(backup),
+            "files": {"../CLAUDE.md": {"before": None, "after": hashlib.sha256(claude.read_bytes()).hexdigest()}},
+            "settings_before": {}, "settings_after": {}, "settings_files": []}), encoding="utf-8")
+        self.run_script("workspace-hooks.py", "rollback", "--workspace", self.workspace, "--yes", status=1)
+        self.assertEqual(claude.read_text(encoding="utf-8"), "KEEP\n")
+
+        outside = self.workspace / "outside.txt"; outside.write_text("ORIGINAL", encoding="utf-8")
+        evil = backup_root / "evil.tar.gz"
+        write_tar(evil, {"workspace": str(self.workspace), "label": "evil", "had_manifest": False,
+                         "settings_entries": [{"path": str(outside), "arc": "settings/0.json", "existed": True}]},
+                  {"settings/0.json": "PWNED"})
+        manifest.write_text(json.dumps({"format": "save-mode-workspace-hooks-v1", "backup": str(evil),
+            "files": {}, "settings_before": {}, "settings_after": {}, "settings_files": []}), encoding="utf-8")
+        self.run_script("workspace-hooks.py", "rollback", "--workspace", self.workspace, "--yes", status=1)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "ORIGINAL")
+
+    def test_workspace_hooks_interrupted_transaction_can_rollback(self):
+        hooks = self.workspace / "hooks"
+        hooks.mkdir()
+        old = hooks / "session-start-pointer.py"
+        old.write_text("# old pointer\n", encoding="utf-8")
+        code = f'''
+import importlib.util, os
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("wh_crash", {str(HERE / 'workspace-hooks.py')!r})
+wh = importlib.util.module_from_spec(spec); spec.loader.exec_module(wh)
+real = wh.atomic_copy
+count = [0]
+def crash(src, dst, **kw):
+    real(src, dst, **kw); count[0] += 1
+    if count[0] == 2: os._exit(73)
+wh.atomic_copy = crash
+wh.do_upgrade(Path({str(self.workspace)!r}), Path({str(HERE)!r}), None, False, True)
+'''
+        proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 73, proc.stderr)
+        tx = self.state / "workspace-hooks-transaction.json"
+        self.assertTrue(tx.exists())
+        self.assertFalse((self.state / "workspace-hooks.json").exists())
+        status = json.loads(self.run_script("workspace-hooks.py", "status", "--workspace", self.workspace, "--json"))
+        self.assertTrue(status["interrupted_transaction"])
+        self.run_script("workspace-hooks.py", "rollback", "--workspace", self.workspace, "--yes")
+        self.assertEqual(old.read_text(encoding="utf-8"), "# old pointer\n")
+        self.assertFalse(tx.exists())
+
+    def test_install_rejects_source_symlinks(self):
+        source = self.workspace / "evil-source"
+        (source / "templates").mkdir(parents=True)
+        (source / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        outside = self.workspace / "secret.txt"; outside.write_text("SECRET", encoding="utf-8")
+        for name in ("CLAUDE.md", "AGENTS.md", "START-HERE.md"):
+            (source / "templates" / name).symlink_to(outside)
+        target = self.workspace / "skills" / "save-mode"
+        self.run_script("install.py", "--source", source, "--target", target,
+                        "--workspace", self.workspace, "--apply-workspace", status=1)
+        self.assertFalse(target.exists())
+        self.assertFalse((self.workspace / "CLAUDE.md").exists())
+
+    def test_uninstall_rejects_symlink_hooks_root(self):
+        target = self.workspace / "skills" / "save-mode"
+        self.run_script("install.py", "--source", HERE.parent, "--target", target)
+        outside = self.workspace / "outside-hooks"; outside.mkdir()
+        shutil.copy2(target / "scripts" / "session-start-pointer.py", outside / "session-start-pointer.py")
+        (self.workspace / "hooks").symlink_to(outside, target_is_directory=True)
+        self.run_script("uninstall.py", "--target", target, "--workspace", self.workspace,
+                        "--remove-workspace-hooks", "--yes", status=1)
+        self.assertTrue((outside / "session-start-pointer.py").exists())
+        self.assertTrue(target.exists())
+
+    @unittest.skipUnless(shutil.which("7z"), "7z not installed")
+    def test_backup_rejects_output_and_passphrase_inside_source(self):
+        (self.workspace / "CLAUDE.md").write_text("# rules\n", encoding="utf-8")
+        mem = self.workspace / "memory"; mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        home = self.workspace / "home"; home.mkdir()
+        self.run_script("backup.py", "--workspace", self.workspace, "--home", home,
+                        "--out", self.workspace / "assistant" / "out", "--quick", status=1)
+        self.run_script("backup.py", "--workspace", self.workspace, "--home", home,
+                        "--passphrase-dir", self.workspace / "assistant" / "pass", "--quick", status=1)
+
+    @unittest.skipUnless(shutil.which("7z"), "7z not installed")
+    def test_backup_rotation_removes_old_passphrase(self):
+        (self.workspace / "CLAUDE.md").write_text("# rules\n", encoding="utf-8")
+        mem = self.workspace / "memory"; mem.mkdir()
+        (mem / "MEMORY.md").write_text("# memory\n", encoding="utf-8")
+        home = self.workspace / "home"; home.mkdir()
+        out = self.workspace / "out"; passwords = self.workspace / "pass"
+        for _ in range(2):
+            self.run_script("backup.py", "--workspace", self.workspace, "--home", home,
+                            "--out", out, "--passphrase-dir", passwords, "--quick", "--keep", "1",
+                            "--compression-level", "0")
+        self.assertEqual(len(list(out.glob("*.7z"))), 1)
+        self.assertEqual(len(list(passwords.glob("*.passphrase"))), 1)
+
+    def test_restore_rejects_string_aliases_and_enforces_mode(self):
+        source = self.restore_source()
+        manifest_path = source / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["source_workspace_aliases"] = "a"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        target = self.workspace / "restored"
+        self.run_script("restore.py", "--source", source, "--workspace", target, status=1)
+        self.assertFalse(target.exists())
+        manifest["source_workspace_aliases"] = [str(self.workspace)]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        os.chmod(source / "workspace" / "CLAUDE.md", 0o666)
+        self.run_script("restore.py", "--source", source, "--workspace", target)
+        mode = (target / "CLAUDE.md").stat().st_mode
+        if os.name == "nt":
+            # Windows chmod only controls the read-only attribute; POSIX mode bits
+            # such as group/other permissions are represented by NTFS ACLs instead.
+            self.assertTrue(mode & 0o200)
+        else:
+            self.assertEqual(mode & 0o077, 0)
+
+    def test_restore_target_conflict_leaves_no_partial_files(self):
+        source = self.restore_source()
+        target = self.workspace / "restored"
+        target.mkdir()
+        (target / "assistant").write_text("conflict", encoding="utf-8")
+        self.run_script("restore.py", "--source", source, "--workspace", target, "--force", status=1)
+        self.assertFalse((target / "CLAUDE.md").exists())
+        self.assertEqual((target / "assistant").read_text(encoding="utf-8"), "conflict")
+
+    def test_atomic_copy_rejects_symlink_source_and_write_replaces_link(self):
+        import importlib.util
+        sys.path.insert(0, str(HERE))
+        spec = importlib.util.spec_from_file_location("fs_test", HERE / "save_mode_fs.py")
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        victim = self.workspace / "victim.txt"; victim.write_text("KEEP", encoding="utf-8")
+        link = self.workspace / "link.txt"; link.symlink_to(victim)
+        with self.assertRaises(ValueError):
+            module.atomic_copy(link, self.workspace / "copied.txt")
+        self.assertFalse((self.workspace / "copied.txt").exists())
+        module.atomic_write(link, b"NEW", mode=0o600)
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
+        self.assertEqual(link.read_bytes(), b"NEW")
+
 if __name__ == "__main__":
     for _s in (sys.stdout, sys.stderr):
         if hasattr(_s, "reconfigure"):

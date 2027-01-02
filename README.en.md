@@ -190,6 +190,8 @@ python3 -I scripts/save-mode --workspace <workspace> backup \
   --out /path/to/backups --passphrase-dir /path/to/private-passphrases
 ```
 
+`--out` and `--passphrase-dir` must stay outside the trees actually archived (the default `assistant/.hooks/full-backup-passphrases/` directory is explicitly excluded and therefore allowed). On POSIX, restore forces `0600` file permissions (`0700` for executables); on Windows, group/other permissions are governed by NTFS ACLs and only the read-only attribute is set. Target conflicts or copy failures roll back already restored files.
+
 ## License
 
 [MIT](LICENSE)

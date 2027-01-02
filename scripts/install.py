@@ -19,6 +19,7 @@ sys.path.insert(0, str(HERE))
 from save_mode_stdio import ensure_utf8_stdio
 ensure_utf8_stdio()
 from save_mode_install_lock import install_lock
+from save_mode_fs import atomic_write, is_plain_file, is_reparse_point, reject_symlink_tree
 
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache"}
 WORKSPACE_FILES = ("CLAUDE.md", "AGENTS.md", "START-HERE.md")
@@ -42,7 +43,7 @@ def backup_workspace(workspace: Path, backup_root: Path, stamp: str) -> Path:
     with tarfile.open(backup, "w:gz") as tar:
         for rel in WORKSPACE_FILES:
             path = workspace / rel
-            if path.is_file():
+            if is_plain_file(path):
                 tar.add(path, arcname=rel)
     os.chmod(backup, 0o600)
     return backup
@@ -56,6 +57,8 @@ def restore_workspace(workspace: Path, backup: Path, before: dict[str, str | Non
                 destination = (root / member.name).resolve()
                 if not destination.is_relative_to(root):
                     raise ValueError(f"工作区备份路径越界：{member.name}")
+                if member.issym() or member.islnk() or not member.isfile():
+                    raise ValueError(f"工作区备份含非普通文件：{member.name}")
             tar.extractall(root)
         for rel in WORKSPACE_FILES:
             path = workspace / rel
@@ -63,10 +66,9 @@ def restore_workspace(workspace: Path, backup: Path, before: dict[str, str | Non
                 path.unlink(missing_ok=True)
             else:
                 source = root / rel
-                if not source.is_file():
-                    raise RuntimeError(f"工作区回滚备份缺失：{rel}")
-                path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, path)
+                if not source.is_file() or source.is_symlink():
+                    raise RuntimeError(f"工作区回滚备份缺失或非法：{rel}")
+                atomic_write(path, source.read_bytes(), mode=0o600)
 
 
 def main() -> int:
@@ -78,9 +80,18 @@ def main() -> int:
     parser.add_argument("--apply-workspace", action="store_true", help="备份并应用 CLAUDE.md/AGENTS.md/START-HERE.md 模板")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    source = args.source.resolve()
+    raw_source = args.source.expanduser()
+    if raw_source.is_symlink():
+        print(f"拒绝符号链接来源：{raw_source}", file=sys.stderr)
+        return 1
+    source = raw_source.resolve()
+    try:
+        reject_symlink_tree(source, SKIP_DIRS)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     raw_target = args.target.expanduser()
-    if raw_target.is_symlink():
+    if is_reparse_point(raw_target):
         print(f"拒绝写入符号链接目标：{raw_target}", file=sys.stderr)
         return 1
     target = raw_target.resolve()
@@ -154,11 +165,16 @@ def main() -> int:
         holding = backup_root / f".save-mode-old-{stamp}"
         committed = False
         try:
-            shutil.copytree(source, stage, dirs_exist_ok=True,
+            shutil.copytree(source, stage, dirs_exist_ok=True, symlinks=True,
                             ignore=shutil.ignore_patterns(*SKIP_DIRS, "*.pyc", "*.pyo", "INSTALL-MANIFEST.json"))
+            # copytree(symlinks=True) preserves links instead of following them; reject
+            # any link that appeared between the preflight and the copy.
+            reject_symlink_tree(stage, SKIP_DIRS)
             workspace_migration = None
             if workspace:
-                after = {rel: file_hash(source / "templates" / rel) for rel in WORKSPACE_FILES}
+                after = {rel: file_hash(stage / "templates" / rel) for rel in WORKSPACE_FILES}
+                if any(value is None for value in after.values()):
+                    raise ValueError("工作区模板不是普通文件")
                 workspace_migration = {
                     "workspace": str(workspace),
                     "backup": str(workspace_backup),
@@ -194,7 +210,10 @@ def main() -> int:
             if workspace:
                 try:
                     for rel in WORKSPACE_FILES:
-                        shutil.copy2(source / "templates" / rel, workspace / rel)
+                        template = target / "templates" / rel
+                        if not template.is_file() or template.is_symlink():
+                            raise ValueError(f"工作区模板不是普通文件：{rel}")
+                        atomic_write(workspace / rel, template.read_bytes(), mode=0o600)
                 except BaseException:
                     committed = False
                     try:

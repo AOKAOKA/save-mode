@@ -119,7 +119,7 @@ python3 <skill-root>/scripts/save-mode --workspace <workspace> backup \
   --out /path/to/backups --passphrase-dir /path/to/private-passphrases
 ```
 
-`--out` 只影响压缩包、校验文件和回执；口令始终单独保存，不会放进压缩包。
+`--out` 只影响压缩包、校验文件和回执；口令始终单独保存，不会放进压缩包。输出/口令目录不能位于实际被备份树内（默认口令目录被明确排除，允许）。
 
 ### 恢复
 
@@ -144,7 +144,7 @@ python3 <skill-root>/scripts/save-mode --workspace <workspace> hooks upgrade --y
 python3 <skill-root>/scripts/save-mode --workspace <workspace> hooks rollback --yes
 ```
 
-升级只动工作区 `hooks/` 里的运行时脚本和存档模式钩子注册，不碰 `priv-guard.py` 等自定义脚本，不覆盖 `CLAUDE.md`、`HANDOFF.md` 和记忆。若升级后改过被管理的文件，回滚默认拒绝执行，需显式 `--force`。详见 `<skill-root>/docs/migration.md`。
+升级只动工作区 `hooks/` 里的运行时脚本和存档模式钩子注册，不碰 `priv-guard.py` 等自定义脚本，不覆盖 `CLAUDE.md`、`HANDOFF.md` 和记忆。若升级后改过被管理的文件，回滚默认拒绝执行，需显式 `--force`。升级过程有事务清单；若进程硬崩溃，`hooks status` 会提示未完成事务，执行 `hooks rollback --yes` 即可恢复。详见 `<skill-root>/docs/migration.md`。
 
 ## 无钩子客户端
 

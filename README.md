@@ -212,6 +212,8 @@ python3 -I scripts/save-mode --workspace <workspace> backup \
   --out /path/to/backups --passphrase-dir /path/to/private-passphrases
 ```
 
+`--out` 与 `--passphrase-dir` 不能放在实际被备份的目录树内（默认口令目录 `assistant/.hooks/full-backup-passphrases/` 会被明确排除，因此允许）。POSIX 下恢复强制文件权限为 `0600`、可执行脚本为 `0700`；Windows 的组/其他权限由 NTFS ACL 决定，脚本仅设置可写/只读属性。目标路径冲突或复制失败会回滚已恢复文件。
+
 ## 许可
 
 [MIT](LICENSE)

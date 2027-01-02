@@ -12,14 +12,23 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
 import sys
+import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from save_mode_fs import (atomic_copy, atomic_write, ensure_no_symlink_components,
+                          is_plain_file, is_reparse_point, unlink_plain_file)
 
 TOP_LEVEL_DOCS = {
     "START-HERE.md", "RESTORE.md", "PROGRESS-SNAPSHOT.md",
     "CREDENTIALS-INDEX.md", "manifest.json",
 }
+WINDOWS_ABS = re.compile(r"^[A-Za-z]:[\\/]")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def sha256_file(path: Path) -> str:
@@ -31,10 +40,37 @@ def sha256_file(path: Path) -> str:
 
 
 def safe_rel(value: str) -> Path:
+    if not isinstance(value, str) or not value or CONTROL.search(value):
+        raise ValueError(f"manifest 路径无效：{value!r}")
+    if value.startswith(("\\\\", "//")) or WINDOWS_ABS.match(value):
+        raise ValueError(f"manifest 路径不能是绝对路径：{value}")
     rel = Path(value)
-    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+    if rel.is_absolute() or not rel.parts or any(part in {"..", "."} for part in rel.parts):
         raise ValueError(f"manifest 路径越界：{value}")
     return rel
+
+
+def normalized_mode(item: dict) -> int:
+    mode = item.get("mode", 0o600)
+    if not isinstance(mode, int) or isinstance(mode, bool) or not 0 <= mode <= 0o777:
+        raise ValueError(f"manifest 权限无效：{item.get('path')}")
+    return 0o700 if mode & 0o111 else 0o600
+
+
+def workspace_aliases(manifest: dict) -> list[str]:
+    raw = manifest.get("source_workspace_aliases")
+    if raw is None:
+        raw = [manifest.get("source_workspace")]
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        raise ValueError("manifest source_workspace_aliases 必须是字符串列表")
+    cleaned = []
+    for item in raw:
+        if not item or item in {".", "/"} or CONTROL.search(item):
+            raise ValueError("manifest 来源工作区别名无效")
+        if not (Path(item).is_absolute() or WINDOWS_ABS.match(item)):
+            raise ValueError(f"manifest 来源工作区不是绝对路径：{item}")
+        cleaned.append(item)
+    return sorted(set(cleaned), key=len, reverse=True)
 
 
 def actual_files(source: Path) -> tuple[set[str], list[str]]:
@@ -44,13 +80,13 @@ def actual_files(source: Path) -> tuple[set[str], list[str]]:
         root_path = Path(root)
         for name in list(dirs):
             candidate = root_path / name
-            if candidate.is_symlink():
+            if is_reparse_point(candidate):
                 errors.append(f"来源含符号链接目录：{candidate.relative_to(source)}")
                 dirs.remove(name)
         for name in names:
             candidate = root_path / name
             rel = candidate.relative_to(source).as_posix()
-            if candidate.is_symlink() or not candidate.is_file():
+            if is_reparse_point(candidate) or not candidate.is_file():
                 errors.append(f"来源含非普通文件：{rel}")
                 continue
             if rel != "manifest.json":
@@ -78,14 +114,25 @@ def verify_manifest(source: Path, manifest: dict) -> list[str]:
             errors.append(f"manifest 路径重复：{rel_name}")
         listed.add(rel_name)
         path = source / rel
-        if path.is_symlink() or not path.is_file():
+        if is_reparse_point(path) or not path.is_file():
             errors.append(f"缺失或非普通文件：{rel_name}")
+            continue
+        if not isinstance(item.get("size"), int) or isinstance(item.get("size"), bool) or item["size"] < 0:
+            errors.append(f"大小字段无效：{rel_name}")
             continue
         if path.stat().st_size != item.get("size"):
             errors.append(f"大小不符：{rel_name}")
             continue
-        if sha256_file(path) != item.get("sha256"):
+        digest = item.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            errors.append(f"sha256 字段无效：{rel_name}")
+            continue
+        if sha256_file(path) != digest:
             errors.append(f"sha256 不符：{rel_name}")
+        try:
+            normalized_mode(item)
+        except ValueError as exc:
+            errors.append(str(exc))
     found, source_errors = actual_files(source)
     errors.extend(source_errors)
     for rel in sorted(found - listed):
@@ -94,7 +141,7 @@ def verify_manifest(source: Path, manifest: dict) -> list[str]:
 
 
 def reject_symlink_root(root: Path) -> None:
-    if root.is_symlink():
+    if is_reparse_point(root):
         raise ValueError(f"拒绝符号链接目标根目录：{root}")
 
 
@@ -103,17 +150,19 @@ def safe_destination(root: Path, rel: Path) -> Path:
     current = root
     for part in rel.parts:
         current = current / part
-        if current.is_symlink():
+        if current.is_symlink() or is_reparse_point(current):
             raise ValueError(f"拒绝符号链接目标路径：{current}")
     return current
 
 
-def copy_file(src: Path, dst: Path, *, force: bool, skipped: list[str]) -> None:
+def copy_file(src: Path, dst: Path, *, force: bool, skipped: list[str], mode: int = 0o600) -> None:
     if dst.exists() and not force:
         skipped.append(f"已存在，未覆盖：{dst}")
         return
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
+    if is_reparse_point(dst):
+        raise ValueError(f"拒绝覆盖符号链接目标：{dst}")
+    ensure_no_symlink_components(dst.parent)
+    atomic_copy(src, dst, mode=mode)
 
 
 def plan_copies(manifest: dict, workspace: Path, memory_dir: Path, environment_root: Path,
@@ -123,10 +172,16 @@ def plan_copies(manifest: dict, workspace: Path, memory_dir: Path, environment_r
         rel_name = item["path"]
         rel = safe_rel(rel_name)
         if rel.parts[0] == "workspace":
+            if len(rel.parts) < 2:
+                raise ValueError(f"manifest 含无效工作区路径：{rel_name}")
             dst = safe_destination(workspace, Path(*rel.parts[1:]))
         elif rel.parts[0] == "memory":
+            if len(rel.parts) < 2:
+                raise ValueError(f"manifest 含无效记忆路径：{rel_name}")
             dst = safe_destination(memory_dir, Path(*rel.parts[1:]))
         elif rel.parts[0] == "environment":
+            if len(rel.parts) < 2:
+                raise ValueError(f"manifest 含无效环境路径：{rel_name}")
             dst = safe_destination(environment_root, Path(*rel.parts[1:]))
         elif rel.parts[0] == "skill-bundle" and len(rel.parts) > 1:
             dst = safe_destination(skill_dir, Path(*rel.parts[1:]))
@@ -154,6 +209,75 @@ def rewrite_paths(value, old: str, new: str, counter: list[int]):
     if isinstance(value, dict):
         return {key: rewrite_paths(item, old, new, counter) for key, item in value.items()}
     return value
+
+
+def preflight_plan(plan: list[tuple[str, Path]]) -> None:
+    for _, dst in plan:
+        ensure_no_symlink_components(dst.parent)
+        if is_reparse_point(dst):
+            raise ValueError(f"拒绝覆盖符号链接目标：{dst}")
+        if dst.exists() and not is_plain_file(dst):
+            raise ValueError(f"目标不是普通文件：{dst}")
+        current = dst.parent
+        while not current.exists() and current != current.parent:
+            current = current.parent
+        if not current.is_dir():
+            raise ValueError(f"目标父路径不是目录：{current}")
+
+
+def ensure_dir_tracked(path: Path, created: list[Path]) -> None:
+    missing = []
+    current = path
+    while not current.exists() and current != current.parent:
+        missing.append(current)
+        current = current.parent
+    if not current.is_dir():
+        raise ValueError(f"目标父路径不是目录：{current}")
+    for directory in reversed(missing):
+        directory.mkdir()
+        created.append(directory)
+
+
+def copy_plan_transaction(plan: list[tuple[str, Path]], source: Path, workspace: Path,
+                          force: bool, skipped: list[str], modes: dict[str, int]) -> None:
+    """Copy all files with per-file rollback if any later copy fails."""
+    created: list[Path] = []
+    actions: list[tuple[Path, Path | None, int | None]] = []
+    with tempfile.TemporaryDirectory(prefix="save-mode-restore-rollback-") as td:
+        rollback_root = Path(td)
+        try:
+            for rel_name, dst in plan:
+                ensure_dir_tracked(dst.parent, created)
+                if dst.exists() and not force:
+                    skipped.append(f"已存在，未覆盖：{dst}")
+                    continue
+                if is_reparse_point(dst) or (dst.exists() and not is_plain_file(dst)):
+                    raise ValueError(f"目标不是普通文件：{dst}")
+                mode = modes.get(rel_name, 0o600)
+                old_backup = None
+                old_mode = None
+                if dst.exists():
+                    old_mode = stat.S_IMODE(dst.stat().st_mode)
+                    old_backup = rollback_root / f"{len(actions)}.bak"
+                    atomic_copy(dst, old_backup, mode=old_mode)
+                copy_file(source / safe_rel(rel_name), dst, force=force, skipped=skipped,
+                          mode=mode)
+                actions.append((dst, old_backup, old_mode))
+        except BaseException:
+            for dst, old_backup, old_mode in reversed(actions):
+                try:
+                    if old_backup is None:
+                        unlink_plain_file(dst)
+                    else:
+                        atomic_copy(old_backup, dst, mode=old_mode or 0o600)
+                except (OSError, ValueError):
+                    pass
+            for directory in reversed(created):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+            raise
 
 
 def main() -> int:
@@ -235,8 +359,14 @@ def main() -> int:
 
     skipped: list[str] = []
     replacements = [0]
-    old_workspaces = manifest.get("source_workspace_aliases") or [manifest.get("source_workspace")]
-    old_workspaces = sorted({str(item) for item in old_workspaces if item}, key=len, reverse=True)
+    try:
+        old_workspaces = workspace_aliases(manifest)
+        modes = {item["path"]: normalized_mode(item) for item in manifest["files"]}
+        modes["manifest.json"] = 0o600
+        preflight_plan(plan)
+    except ValueError as exc:
+        print(f"恢复目标校验失败：{exc}", file=sys.stderr)
+        return 1
 
     if args.dry_run:
         print(f"校验通过：{len(manifest.get('files', []))} 个文件")
@@ -247,9 +377,7 @@ def main() -> int:
         print(f"环境模式：{environment_mode}")
         return 0
 
-    workspace.mkdir(parents=True, exist_ok=True)
-    for rel_name, dst in plan:
-        copy_file(source / safe_rel(rel_name), dst, force=args.force, skipped=skipped)
+    copy_plan_transaction(plan, source, workspace, args.force, skipped, modes)
 
     for rel in (".claude/settings.local.json", ".claude/settings.json"):
         settings = safe_destination(workspace, Path(rel))
@@ -258,8 +386,7 @@ def main() -> int:
                 data = json.loads(settings.read_text(encoding="utf-8"))
                 for old_workspace in old_workspaces:
                     data = rewrite_paths(data, old_workspace, str(workspace), replacements)
-                settings.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                os.chmod(settings, 0o600)
+                atomic_write(settings, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
             except (OSError, ValueError) as exc:
                 skipped.append(f"设置路径改写失败：{exc}")
 
@@ -281,8 +408,7 @@ def main() -> int:
 ## 跳过项
 
 """ + ("\n".join(f"- {item}" for item in skipped) if skipped else "- 无") + "\n"
-    report_path.write_text(report, encoding="utf-8")
-    os.chmod(report_path, 0o600)
+    atomic_write(report_path, report.encode("utf-8"), mode=0o600)
 
     print(f"校验通过：{len(manifest.get('files', []))} 个文件")
     print(f"工作区：{workspace}")

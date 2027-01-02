@@ -20,7 +20,7 @@ import json
 import os
 import re
 import shlex
-import shutil
+import stat
 import sys
 import tarfile
 import tempfile
@@ -32,6 +32,9 @@ sys.path.insert(0, str(HERE))
 from save_mode_stdio import ensure_utf8_stdio
 ensure_utf8_stdio()
 from save_mode_install_lock import install_lock
+from save_mode_fs import (atomic_copy, atomic_write, ensure_no_symlink_components,
+                          is_plain_file, is_reparse_point, path_within, safe_rel,
+                          unlink_plain_file)
 
 HOOK_ENTRIES = (
     "session-start-pointer.py", "protocol-check.py", "handoff-store.py",
@@ -46,10 +49,11 @@ HOOK_ENTRIES = (
 KNOWN_HOOK_SCRIPTS = {
     "session-start-pointer.py", "handoff-inject.py", "session-start-context.py",
     "protocol-check.py", "handoff-store.py", "session-ack.py",
-    "session-end-capture.py",
+    "session-end-capture.py", "memory-index-sync.py",
 }
-LEGACY_SESSION_START = {"handoff-inject.py", "session-start-context.py"}
+LEGACY_SESSION_START = {"handoff-inject.py", "session-start-context.py", "memory-index-sync.py"}
 FORMAT = "save-mode-workspace-hooks-v1"
+TRANSACTION_FORMAT = "save-mode-workspace-hooks-transaction-v1"
 WINDOWS_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 
 
@@ -92,16 +96,29 @@ def runtime_files(script_dir: Path) -> list[str]:
 
 
 def command_script(command) -> str | None:
+    """Return the script argument of an interpreter command, never a stray .py option."""
     if not isinstance(command, str) or not command:
         return None
     try:
         parts = shlex.split(command, posix=(os.name != "nt"))
     except ValueError:
         parts = command.split()
-    for part in parts:
-        clean = part.strip('"').strip("'")
-        if clean.endswith(".py"):
-            return Path(clean.replace("\\", "/")).name
+    for index, part in enumerate(parts):
+        clean = part.strip('"').strip("'").replace("\\", "/")
+        base = clean.rsplit("/", 1)[-1].lower()
+        is_python = base == "py" or bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", base))
+        if not is_python:
+            continue
+        rest = parts[index + 1:]
+        if any(item in {"-m", "--module", "-c", "--command"} for item in rest):
+            return None
+        for item in rest:
+            candidate = item.strip('"').strip("'").replace("\\", "/")
+            if candidate.startswith("-"):
+                continue
+            if candidate.endswith(".py"):
+                return candidate.rsplit("/", 1)[-1]
+        return None
     return None
 
 
@@ -147,8 +164,12 @@ def canonical_hooks(script_dir: Path, existing: list[dict], with_preview: bool) 
 
 def merge_hooks(settings: dict, canonical: dict) -> tuple[dict, list[str], list[str]]:
     """替换 Save Mode 钩子项为 canonical 版本，保留其余用户钩子与 settings 字段。"""
+    if not isinstance(settings, dict):
+        raise ValueError("settings 必须是对象")
     new = copy.deepcopy(settings)
     old_hooks = new.get("hooks") or {}
+    if not isinstance(old_hooks, dict):
+        raise ValueError("hooks 必须是对象")
     merged: dict[str, list] = {}
     removed: list[str] = []
     preserved: list[str] = []
@@ -157,11 +178,18 @@ def merge_hooks(settings: dict, canonical: dict) -> tuple[dict, list[str], list[
             raise ValueError(f"hooks.{event} 不是列表")
         kept_groups = []
         for group in groups:
+            if not isinstance(group, dict):
+                raise ValueError(f"hooks.{event} 含非对象分组")
             hooks_list = group.get("hooks") or []
+            if not isinstance(hooks_list, list):
+                raise ValueError(f"hooks.{event}.hooks 不是列表")
             kept_hooks = []
             for item in hooks_list:
-                script = command_script(item.get("command") if isinstance(item, dict) else None)
-                if script in KNOWN_HOOK_SCRIPTS:
+                if not isinstance(item, dict):
+                    raise ValueError(f"hooks.{event} 含非对象钩子")
+                script = command_script(item.get("command"))
+                legacy_index = script == "memory-index-sync.py" and event != "SessionStart"
+                if script in KNOWN_HOOK_SCRIPTS and not legacy_index:
                     removed.append(script)
                 else:
                     kept_hooks.append(item)
@@ -193,20 +221,87 @@ def manifest_path(workspace: Path) -> Path:
     return workspace / "assistant" / ".hooks" / "workspace-hooks.json"
 
 
+def transaction_path(workspace: Path) -> Path:
+    return workspace / "assistant" / ".hooks" / "workspace-hooks-transaction.json"
+
+
+def validate_hooks_dir(workspace: Path) -> Path:
+    hooks = workspace / "hooks"
+    if is_reparse_point(hooks):
+        raise ValueError(f"拒绝符号链接 hooks 目录：{hooks}")
+    if hooks.exists() and not hooks.is_dir():
+        raise ValueError(f"hooks 不是目录：{hooks}")
+    return hooks
+
+
+def validate_state_dir(workspace: Path) -> None:
+    state = workspace / "assistant" / ".hooks"
+    ensure_no_symlink_components(state, root=workspace)
+
+
+def validate_backup_parent(workspace: Path, path: Path) -> None:
+    ensure_no_symlink_components(path.parent, root=workspace)
+
+
+def managed_name(value: str) -> str:
+    if not isinstance(value, str) or not value or value in {".", ".."}:
+        raise ValueError(f"无效受管文件名：{value!r}")
+    if "/" in value or "\\" in value or WINDOWS_ABS.match(value):
+        raise ValueError(f"受管文件名不能含路径：{value}")
+    return value
+
+
+def settings_hash(data: dict) -> str:
+    return hashlib.sha256((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).hexdigest()
+
+
+def validate_rollback_manifest(workspace: Path, manifest: dict) -> Path:
+    if not isinstance(manifest, dict) or manifest.get("format") not in {FORMAT, TRANSACTION_FORMAT}:
+        raise ValueError("清单格式不受支持")
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        raise ValueError("清单 files 必须是对象")
+    for name, hashes in files.items():
+        managed_name(name)
+        if not isinstance(hashes, dict):
+            raise ValueError(f"清单文件记录无效：{name}")
+    backup = Path(str(manifest.get("backup") or ""))
+    backup_root = (workspace / "backups" / "workspace-hooks").resolve()
+    if not backup.is_file() or not path_within(backup.resolve(), backup_root):
+        raise ValueError(f"升级前备份缺失或不在受信目录：{backup}")
+    for key in ("settings_before", "settings_after"):
+        values = manifest.get(key) or {}
+        if not isinstance(values, dict):
+            raise ValueError(f"清单 {key} 必须是对象")
+        for raw_path in values:
+            path = Path(raw_path)
+            if not path.is_absolute() or not path_within(path.resolve(), workspace.resolve()):
+                raise ValueError(f"清单设置路径越界：{raw_path}")
+    return backup
+
+
+def load_rollback_manifest(workspace: Path) -> tuple[dict, Path]:
+    validate_state_dir(workspace)
+    final = manifest_path(workspace)
+    transaction = transaction_path(workspace)
+    source = final if final.is_file() else transaction
+    if not source.is_file():
+        raise ValueError(f"没有升级清单：{final}")
+    manifest = json.loads(source.read_text(encoding="utf-8"))
+    validate_rollback_manifest(workspace, manifest)
+    return manifest, source
+
+
 def write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
-    try:
-        tmp.write_bytes(data)
-        os.chmod(tmp, mode if mode is not None else 0o600)
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
+    atomic_write(path, data, mode=mode if mode is not None else 0o600)
 
 
 def write_settings(path: Path, data: dict) -> None:
-    mode = (path.stat().st_mode & 0o777) if path.exists() else 0o600
+    if is_reparse_point(path):
+        raise ValueError(f"拒绝写入符号链接配置：{path}")
+    mode = stat.S_IMODE(path.lstat().st_mode) if path.exists() else 0o600
+    if mode & 0o077:
+        mode &= 0o700
     write_bytes(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode)
 
 
@@ -221,9 +316,9 @@ def make_backup_tar(path: Path, workspace: Path, names: list[str], settings: lis
                     mp: Path, label: str) -> dict:
     entries = []
     for index, s in enumerate(settings):
-        existed = s.is_file()
-        if existed and s.is_symlink():
+        if is_reparse_point(s):
             raise ValueError(f"拒绝备份符号链接配置：{s}")
+        existed = is_plain_file(s)
         entries.append({"path": str(s.resolve()), "arc": f"settings/{index}.json", "existed": existed})
     meta = {"workspace": str(workspace), "label": label, "settings_entries": entries,
             "had_manifest": mp.is_file()}
@@ -243,17 +338,26 @@ def make_backup_tar(path: Path, workspace: Path, names: list[str], settings: lis
     return meta
 
 
-def restore_settings_from(root: Path, entries: list[dict]) -> None:
+def restore_settings_from(root: Path, entries: list[dict], workspace: Path,
+                          allowed_paths: set[Path]) -> None:
+    if not isinstance(entries, list):
+        raise ValueError("备份 settings_entries 必须是列表")
     for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise ValueError("备份 settings_entries 含无效条目")
         dst = Path(entry["path"])
-        if entry["existed"]:
-            src = root / entry["arc"]
-            if not src.is_file():
-                raise RuntimeError(f"备份缺少配置文件：{entry['arc']}")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+        if dst not in allowed_paths or not path_within(dst.resolve(), workspace.resolve()):
+            raise ValueError(f"备份设置路径越界：{dst}")
+        if is_reparse_point(dst):
+            raise ValueError(f"拒绝恢复符号链接配置：{dst}")
+        if entry.get("existed"):
+            arc = safe_rel(str(entry.get("arc") or ""), label="备份成员")
+            src = root / arc
+            if not is_plain_file(src):
+                raise ValueError(f"备份缺少配置文件：{arc}")
+            atomic_copy(src, dst, mode=0o600)
         else:
-            dst.unlink(missing_ok=True)
+            unlink_plain_file(dst)
 
 
 def extract_backup(tar_path: Path, dest: Path) -> dict:
@@ -274,9 +378,13 @@ def extract_backup(tar_path: Path, dest: Path) -> dict:
 
 def build_plan(workspace: Path, script_dir: Path, explicit_settings: Path | None,
                with_preview: bool) -> tuple[dict, list[str]]:
+    validate_state_dir(workspace)
     names = runtime_files(script_dir)
-    hooks_dir = workspace / "hooks"
+    hooks_dir = validate_hooks_dir(workspace)
     existing_settings_paths = [p for p in settings_targets(workspace, explicit_settings) if p.is_file()]
+    for path in settings_targets(workspace, explicit_settings):
+        if is_reparse_point(path):
+            raise ValueError(f"拒绝符号链接配置：{path}")
     existing_data = [read_json(p) for p in existing_settings_paths]
     canonical = canonical_hooks(script_dir, existing_data, with_preview)
 
@@ -346,9 +454,17 @@ def status_report(workspace: Path, script_dir: Path, explicit_settings: Path | N
                     elif script:
                         custom_registered.append(script)
     mp = manifest_path(workspace)
+    transaction = transaction_path(workspace)
+    interrupted = None
+    if transaction.is_file() and not mp.is_file():
+        try:
+            tx = json.loads(transaction.read_text(encoding="utf-8"))
+            interrupted = {"path": str(transaction), "backup": tx.get("backup")}
+        except (OSError, ValueError):
+            interrupted = {"path": str(transaction), "backup": None}
     return {
         "workspace": str(workspace),
-        "needs_upgrade": bool(plan["files_to_change"] or plan["legacy_hooks_removed"] or plan["settings_files"] or stale),
+        "needs_upgrade": bool(plan["files_to_change"] or plan["legacy_hooks_removed"] or plan["settings_files"] or stale or interrupted),
         "runtime_files_total": len(names),
         "files_different_from_skill": plan["files_to_change"],
         "files_already_matching": plan["files_unchanged"],
@@ -357,8 +473,25 @@ def status_report(workspace: Path, script_dir: Path, explicit_settings: Path | N
         "stale_path_commands": stale,
         "custom_hooks_registered": sorted(set(custom_registered)),
         "has_upgrade_manifest": mp.is_file(),
-        "command_hint": "save-mode --workspace <dir> hooks upgrade（预览） / hooks upgrade --yes（执行）",
+        "interrupted_transaction": interrupted,
+        "command_hint": ("save-mode --workspace <dir> hooks rollback --yes（恢复未完成升级）"
+                         if interrupted else
+                         "save-mode --workspace <dir> hooks upgrade（预览） / hooks upgrade --yes（执行）"),
     }
+
+
+def rollback_conflicts(workspace: Path, manifest: dict) -> list[str]:
+    conflicts = []
+    for name, hashes in manifest.get("files", {}).items():
+        cur = file_hash(workspace / "hooks" / name)
+        if cur != hashes.get("before") and cur != hashes.get("after"):
+            conflicts.append(f"hooks/{name}")
+    for s_path, after_hash in (manifest.get("settings_after") or {}).items():
+        cur = file_hash(Path(s_path))
+        before_hash = (manifest.get("settings_before") or {}).get(s_path)
+        if cur != after_hash and cur != before_hash:
+            conflicts.append(s_path)
+    return conflicts
 
 
 def do_upgrade(workspace: Path, script_dir: Path, explicit_settings: Path | None,
@@ -370,69 +503,102 @@ def do_upgrade(workspace: Path, script_dir: Path, explicit_settings: Path | None
         return 0, result
 
     mp = manifest_path(workspace)
+    tx = transaction_path(workspace)
     with install_lock(workspace / "assistant" / ".hooks" / "workspace-hooks.lock"):
+        if tx.exists():
+            if mp.exists():
+                tx.unlink()  # final manifest committed; only transaction cleanup was interrupted
+            else:
+                return 1, {**result, "result": "refused", "reason": "存在未完成的升级事务，请先执行 hooks rollback --yes 恢复", "transaction": str(tx)}
         # 锁内重新计算，避免并发期间外部改动被覆盖
         plan, names = build_plan(workspace, script_dir, explicit_settings, with_preview)
         settings = settings_targets(workspace, explicit_settings)
+        hooks_dir = validate_hooks_dir(workspace)
+        for name in names:
+            if is_reparse_point(hooks_dir / name):
+                raise ValueError(f"拒绝覆盖符号链接钩子：{hooks_dir / name}")
+        for path in settings:
+            if is_reparse_point(path):
+                raise ValueError(f"拒绝写入符号链接配置：{path}")
+            if not path_within(path.resolve(), workspace.resolve()):
+                raise ValueError(f"设置路径必须位于工作区内：{path}")
+
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         backup = workspace / "backups" / "workspace-hooks" / f"pre-upgrade-{stamp}.tar.gz"
+        validate_backup_parent(workspace, backup)
         make_backup_tar(backup, workspace, names, settings, mp, "pre-upgrade")
 
-        hooks_dir = workspace / "hooks"
         hooks_existed = hooks_dir.is_dir()
         before_hashes = {name: file_hash(hooks_dir / name) for name in names}
         after_hashes = {name: sha256(script_dir / name) for name in names}
         settings_before = {str(s): file_hash(s) for s in settings}
+        settings_after_expected = {}
+        for path in settings:
+            before_data = plan["settings_before_data"][str(path)]
+            after_data = plan["settings_after_data"][str(path)]
+            settings_after_expected[str(path)] = (settings_hash(after_data) if after_data != before_data
+                                                   else file_hash(path))
+        version = ((script_dir.parent / "VERSION").read_text(encoding="utf-8").strip()
+                   if (script_dir.parent / "VERSION").is_file() else "unknown")
+        manifest = {
+            "format": FORMAT,
+            "version": version,
+            "upgraded_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "workspace": str(workspace),
+            "backup": str(backup),
+            "settings_files": [s.resolve().relative_to(workspace.resolve()).as_posix() for s in settings],
+            "files": {name: {"before": before_hashes[name], "after": after_hashes[name]} for name in names},
+            "settings_before": settings_before,
+            "settings_after": settings_after_expected,
+        }
+        # Transaction manifest is durable before the first managed file changes.
+        write_bytes(tx, (json.dumps({**manifest, "format": TRANSACTION_FORMAT}, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), 0o600)
         try:
             hooks_dir.mkdir(parents=True, exist_ok=True)
             for name in names:
                 src = script_dir / name
                 dst = hooks_dir / name
                 if file_hash(dst) != after_hashes[name]:
-                    if dst.is_symlink():
-                        raise ValueError(f"拒绝覆盖符号链接钩子：{dst}")
-                    shutil.copy2(src, dst)
+                    atomic_copy(src, dst, mode=stat.S_IMODE(src.stat().st_mode))
                     if file_hash(dst) != after_hashes[name]:
                         raise RuntimeError(f"写入后校验失败：{dst}")
-            for s in settings:
-                after_data = plan["settings_after_data"][str(s)]
-                before_data = plan["settings_before_data"][str(s)]
+            for path in settings:
+                after_data = plan["settings_after_data"][str(path)]
+                before_data = plan["settings_before_data"][str(path)]
                 if after_data != before_data:
-                    write_settings(s, after_data)
-                    if sha256(s) != hashlib.sha256(
-                        (json.dumps(after_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-                    ).hexdigest():
-                        raise RuntimeError(f"配置写入校验失败：{s}")
-            settings_after = {str(s): file_hash(s) for s in settings}
-            version = (script_dir.parent / "VERSION").read_text(encoding="utf-8").strip() if (script_dir.parent / "VERSION").is_file() else "unknown"
-            manifest = {
-                "format": FORMAT,
-                "version": version,
-                "upgraded_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-                "workspace": str(workspace),
-                "backup": str(backup),
-                "settings_files": [s.resolve().relative_to(workspace.resolve()).as_posix() if s.resolve().is_relative_to(workspace.resolve()) else str(s) for s in settings],
-                "files": {name: {"before": before_hashes[name], "after": after_hashes[name]} for name in names},
-                "settings_before": settings_before,
-                "settings_after": settings_after,
-            }
+                    write_settings(path, after_data)
+                    if sha256(path) != settings_after_expected[str(path)]:
+                        raise RuntimeError(f"配置写入校验失败：{path}")
+            manifest["settings_after"] = {str(s): file_hash(s) for s in settings}
             write_bytes(mp, (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), 0o600)
+            try:
+                tx.unlink(missing_ok=True)
+            except OSError:
+                pass  # final manifest is authoritative; a stale transaction is harmless
         except BaseException as exc:
-            # 失败时立刻用刚生成的备份还原，保持现场原样
-            with tempfile.TemporaryDirectory(prefix="hooks-upgrade-rollback-") as td:
-                root = Path(td).resolve()
-                meta = extract_backup(backup, root)
-                for name in names:
-                    src = root / "hooks" / name
-                    dst = hooks_dir / name
-                    if before_hashes[name] is None:
-                        dst.unlink(missing_ok=True)
-                    elif src.is_file():
-                        shutil.copy2(src, dst)
-                restore_settings_from(root, meta["settings_entries"])
-                if not hooks_existed and hooks_dir.is_dir() and not any(hooks_dir.iterdir()):
-                    hooks_dir.rmdir()
-            result["rolled_back"] = True
+            try:
+                with tempfile.TemporaryDirectory(prefix="hooks-upgrade-rollback-") as td:
+                    root = Path(td).resolve()
+                    meta = extract_backup(backup, root)
+                    for name in names:
+                        src = root / "hooks" / name
+                        dst = hooks_dir / name
+                        if is_reparse_point(dst):
+                            raise ValueError(f"回滚拒绝符号链接钩子：{dst}")
+                        if before_hashes[name] is None:
+                            unlink_plain_file(dst)
+                        elif is_plain_file(src):
+                            atomic_copy(src, dst, mode=stat.S_IMODE(src.stat().st_mode))
+                    restore_settings_from(root, meta["settings_entries"], workspace,
+                                          {Path(p) for p in settings_before})
+                    if not hooks_existed and hooks_dir.is_dir() and not any(hooks_dir.iterdir()):
+                        hooks_dir.rmdir()
+                tx.unlink(missing_ok=True)
+                result["rolled_back"] = True
+            except BaseException as rollback_exc:
+                result["rolled_back"] = False
+                result["rollback_error"] = str(rollback_exc)
+                result["transaction"] = str(tx)
             result["error"] = str(exc)
             return 1, result
 
@@ -448,40 +614,32 @@ def do_upgrade(workspace: Path, script_dir: Path, explicit_settings: Path | None
 
 def do_rollback(workspace: Path, force: bool, yes: bool) -> tuple[int, dict]:
     mp = manifest_path(workspace)
-    if not mp.is_file():
-        return 1, {"result": "refused", "reason": f"没有升级清单：{mp}"}
-    manifest = json.loads(mp.read_text(encoding="utf-8"))
-    if manifest.get("format") != FORMAT:
-        return 1, {"result": "refused", "reason": "清单格式不受支持"}
-    backup = Path(str(manifest.get("backup") or ""))
-    if not backup.is_file():
-        return 1, {"result": "refused", "reason": f"升级前备份缺失：{backup}"}
-
-    conflicts = []
-    for name, hashes in manifest.get("files", {}).items():
-        cur = file_hash(workspace / "hooks" / name)
-        if cur != hashes.get("before") and cur != hashes.get("after"):
-            conflicts.append(f"hooks/{name}")
-    for s_path, after_hash in (manifest.get("settings_after") or {}).items():
-        if file_hash(Path(s_path)) != after_hash:
-            conflicts.append(s_path)
-
-    if conflicts and not force:
-        return 1, {
-            "result": "refused",
-            "reason": "升级后这些文件又被修改过，为保护改动拒绝回滚（确认放弃改动可加 --force）",
-            "modified": conflicts,
-        }
+    tx = transaction_path(workspace)
     if not yes:
-        return 0, {"result": "dry-run", "backup": str(backup), "would_restore_files": len(manifest.get("files", {})),
+        try:
+            manifest, source = load_rollback_manifest(workspace)
+            conflicts = rollback_conflicts(workspace, manifest)
+        except (OSError, ValueError) as exc:
+            return 1, {"result": "refused", "reason": str(exc)}
+        if conflicts and not force:
+            return 1, {"result": "refused", "reason": "升级后这些文件又被修改过，为保护改动拒绝回滚（确认放弃改动可加 --force）", "modified": conflicts}
+        return 0, {"result": "dry-run", "backup": manifest.get("backup"),
+                   "would_restore_files": len(manifest.get("files", {})),
                    "would_restore_settings": len(manifest.get("settings_files", []))}
 
     with install_lock(workspace / "assistant" / ".hooks" / "workspace-hooks.lock"):
+        # Read and re-check inside the same lock used for the write.
+        manifest, source = load_rollback_manifest(workspace)
+        conflicts = rollback_conflicts(workspace, manifest)
+        if conflicts and not force:
+            return 1, {"result": "refused", "reason": "升级后这些文件又被修改过，为保护改动拒绝回滚（确认放弃改动可加 --force）", "modified": conflicts}
+        backup = validate_rollback_manifest(workspace, manifest)
         names = list(manifest.get("files", {}).keys())
         settings = [Path(p) for p in manifest.get("settings_before", {}).keys()]
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         safety = workspace / "backups" / "workspace-hooks" / f"before-rollback-{stamp}.tar.gz"
-        make_backup_tar(safety, workspace, names, settings, mp, "before-rollback")
+        validate_backup_parent(workspace, safety)
+        make_backup_tar(safety, workspace, names, settings, source, "before-rollback")
 
         with tempfile.TemporaryDirectory(prefix="hooks-rollback-") as td:
             root = Path(td).resolve()
@@ -490,23 +648,31 @@ def do_rollback(workspace: Path, force: bool, yes: bool) -> tuple[int, dict]:
             for name, hashes in manifest.get("files", {}).items():
                 dst = workspace / "hooks" / name
                 src = root / "hooks" / name
+                if is_reparse_point(dst):
+                    raise ValueError(f"回滚拒绝符号链接钩子：{dst}")
                 if hashes.get("before") is None:
-                    dst.unlink(missing_ok=True)
+                    unlink_plain_file(dst)
                     removed_created.append(name)
                 else:
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
+                    if not is_plain_file(src):
+                        raise RuntimeError(f"回滚备份缺失：{name}")
+                    atomic_copy(src, dst, mode=stat.S_IMODE(src.stat().st_mode))
                     if file_hash(dst) != hashes.get("before"):
                         raise RuntimeError(f"回滚校验失败：{dst}")
                     restored.append(name)
 
-            restore_settings_from(root, meta["settings_entries"])
+            restore_settings_from(root, meta["settings_entries"], workspace,
+                                  {Path(p) for p in manifest.get("settings_before", {})})
 
             prev_manifest = root / "manifest.json"
-            if meta.get("had_manifest") and prev_manifest.is_file():
-                shutil.copy2(prev_manifest, mp)
+            if meta.get("had_manifest") and is_plain_file(prev_manifest):
+                atomic_copy(prev_manifest, mp, mode=0o600)
             else:
-                mp.unlink(missing_ok=True)
+                unlink_plain_file(mp)
+            try:
+                tx.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return 0, {
         "result": "rolled_back",

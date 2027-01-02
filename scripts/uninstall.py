@@ -20,6 +20,7 @@ sys.path.insert(0, str(HERE))
 from save_mode_stdio import ensure_utf8_stdio
 ensure_utf8_stdio()
 from save_mode_install_lock import install_lock
+from save_mode_fs import atomic_write, is_plain_file, is_reparse_point
 
 MANIFEST = "INSTALL-MANIFEST.json"
 PROTECTED = (
@@ -105,7 +106,9 @@ def apply_workspace_actions(actions: list[dict]) -> list[str]:
             path.unlink(missing_ok=True)
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(action["source"], path)
+            if path.is_symlink():
+                raise ValueError(f"拒绝恢复符号链接工作区文件：{path}")
+            atomic_write(path, action["source"].read_bytes(), mode=action.get("mode", 0o600))
         if file_hash(path) != action["before"]:
             raise RuntimeError(f"工作区设置恢复校验失败：{path}")
         restored.append(str(path))
@@ -120,8 +123,9 @@ def rollback_workspace_actions(actions: list[dict]) -> None:
             path.unlink(missing_ok=True)
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            os.chmod(path, action["current_mode"])
+            if path.is_symlink():
+                raise ValueError(f"拒绝回滚到符号链接工作区文件：{path}")
+            atomic_write(path, data, mode=action["current_mode"])
 
 
 def main() -> int:
@@ -136,7 +140,7 @@ def main() -> int:
     parser.add_argument("--yes", action="store_true", help="确认实际删除；不带此参数只做 dry-run")
     args = parser.parse_args()
     raw_target = args.target.expanduser()
-    if raw_target.is_symlink():
+    if is_reparse_point(raw_target):
         print(f"拒绝删除符号链接目标：{raw_target}", file=sys.stderr)
         return 1
     target = raw_target.resolve()
@@ -146,7 +150,7 @@ def main() -> int:
         if not target.exists():
             print(f"技能目录不存在：{target}")
             return 0
-        if not target.is_dir() or target.is_symlink():
+        if not target.is_dir() or is_reparse_point(target):
             print(f"目标不是普通目录：{target}", file=sys.stderr)
             return 1
         if target.name != "save-mode" and not args.force:
@@ -237,11 +241,17 @@ def main() -> int:
             hook_actions: list[dict] = []
             if args.remove_workspace_hooks and workspace:
                 hooks = workspace / "hooks"
+                if is_reparse_point(hooks):
+                    print(f"拒绝操作符号链接 hooks 目录：{hooks}", file=sys.stderr)
+                    return 1
+                if hooks.exists() and not hooks.is_dir():
+                    print(f"hooks 不是目录：{hooks}", file=sys.stderr)
+                    return 1
                 for rel, item in listed.items():
                     if not rel.startswith("scripts/") or not rel.endswith(".py"):
                         continue
                     path = hooks / Path(rel).name
-                    if not path.is_file() or path.is_symlink():
+                    if not is_plain_file(path):
                         continue
                     if sha256(path) == item.get("sha256"):
                         hook_actions.append({

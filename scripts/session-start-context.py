@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import select
 import sys
@@ -32,13 +33,13 @@ INBOX_NAME = "session-inbox.jsonl"
 def parse_ts(value: object) -> float:
     if value is None or value == "":
         return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
     try:
-        return float(text)
-    except ValueError:
-        pass
+        number = float(value)
+    except (TypeError, ValueError):
+        number = None
+    if number is not None:
+        return number if math.isfinite(number) else 0.0
+    text = str(value).strip()
     try:
         return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
     except (OSError, OverflowError, ValueError):

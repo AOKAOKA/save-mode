@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.7.5
+
+- 安全与健壮性加固：
+  - `workspace-hooks` 回滚严格校验 manifest 文件名、settings 路径与备份成员，拒绝 `../`、绝对路径和目录外写入/删除；拒绝 `hooks` 根目录及受管文件为符号链接/Junction，强制回滚也不再跟随链接覆盖外部文件。
+  - 钩子升级增加事务清单与原子复制：硬崩溃留下 `workspace-hooks-transaction.json`，`hooks status` 会提示，`hooks rollback --yes` 可恢复；冲突检查移入锁内，避免覆盖晚到修改。
+  - 安装器递归拒绝来源符号链接，模板从已验证暂存区原子写入；卸载拒绝符号链接 `hooks` 目录。
+  - 备份拒绝把输出/口令目录放进被备份树，防止口令入包和递归归档；普通文件使用 `O_NOFOLLOW` + 原子复制，SQLite 先落私有临时文件；轮换同步删除旧口令。
+  - 恢复器强化 manifest 类型/权限/路径校验，POSIX 下恢复文件权限收敛为 `0600`（可执行脚本 `0700`），Windows 由 NTFS ACL 决定组/其他权限；目标预检与逐文件回滚避免半恢复；拒绝字符串型 `source_workspace_aliases`。
+  - 钩子 stdin 强制 UTF-8，修复 Windows cp1252 下中文路径静默漏备份；`resume` 对坏 UTF-8 HANDOFF 返回友好错误；frontmatter 引号/反斜杠往返、`inf`/`nan` 时间戳、异常 hooks 结构、`passphrase`/`Token` 脱敏均已修复。
+  - `save-mode.cmd` 优先验证 `py -3`，失败回退验证 `python >= 3.10`，避免 Windows Store 别名或旧 Python 抢占。
+- 自检扩展到 **104 项**，新增符号链接、路径穿越、崩溃事务、cp1252 stdin、备份递归/轮换、恢复权限/事务等回归用例；本机 Linux、C locale 与笔记本原生 Windows 均全量通过（Windows 跳过 2 项 POSIX 用例）。
+
 ## 1.7.4
 
 - 自检扩展至 85 项（新增 `--json-context` 用例与 3 组真实多进程并发用例；Linux 跳过 1 项 POSIX 权限用例、Windows 跳过 2 项 POSIX 用例），本地与 CI 全量运行。

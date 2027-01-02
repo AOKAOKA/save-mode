@@ -36,6 +36,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from save_mode_fs import atomic_copy, is_plain_file, open_plain_file, path_within
 from save_mode_memory import default_memory_dir
 from save_mode_stdio import ensure_utf8_stdio
 ensure_utf8_stdio()
@@ -105,29 +106,39 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
 
 
 def copy_regular(src: Path, dst_root: Path, rel: Path, files: list[dict], excluded: list[str]) -> None:
-    if src.is_symlink():
-        excluded.append(f"symlink:{src}")
-        return
-    if not src.is_file():
-        excluded.append(f"non-regular:{src}")
+    if not is_plain_file(src):
+        excluded.append(f"symlink:{src}" if src.is_symlink() else f"non-regular:{src}")
         return
     dst = dst_root / rel
     dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if src.name == "sessions.db":
-        if dst.exists():
-            dst.unlink()
-        source = sqlite3.connect(str(src))
-        target = sqlite3.connect(str(dst))
+        # SQLite needs a path; first materialize the verified regular file into a
+        # private temp path so a symlink swap cannot redirect the source open.
+        fd, raw_name = tempfile.mkstemp(prefix=".save-mode-db-source-", dir=dst.parent)
+        raw = Path(raw_name)
+        fd2, db_name = tempfile.mkstemp(prefix=".save-mode-db-target-", dir=dst.parent)
+        os.close(fd2)
+        target_db = Path(db_name)
         try:
-            source.backup(target)
-            target.commit()
+            with open_plain_file(src) as source, os.fdopen(fd, "wb") as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+                target.flush()
+                os.fsync(target.fileno())
+            source = sqlite3.connect(str(raw))
+            target = sqlite3.connect(str(target_db))
+            try:
+                source.backup(target)
+                target.commit()
+            finally:
+                target.close()
+                source.close()
+            os.chmod(target_db, 0o600)
+            os.replace(target_db, dst)
         finally:
-            target.close()
-            source.close()
-        os.chmod(dst, 0o600)
+            raw.unlink(missing_ok=True)
+            target_db.unlink(missing_ok=True)
     else:
-        shutil.copy2(src, dst)
-        os.chmod(dst, 0o600)
+        atomic_copy(src, dst, mode=0o600)
     info = dst.stat()
     files.append({
         "path": rel.as_posix(),
@@ -407,6 +418,24 @@ python3 -I restore.py --source <解压目录> --workspace /path/to/new-workspace
     atomic_write(stage / "CREDENTIALS-INDEX.md", credentials_doc.encode("utf-8"))
 
 
+def validate_backup_dirs(workspace: Path, memory: Path, home: Path, out_dir: Path,
+                         passphrase_dir: Path, skill_source: Path | None) -> None:
+    """Prevent recursive backups and passphrase files inside the archived tree."""
+    roots = [workspace / "assistant", workspace / "hooks", memory]
+    roots.extend(home / rel for rel in ENVIRONMENT_DIRS)
+    if skill_source is not None:
+        roots.append(skill_source)
+    for candidate in (out_dir, passphrase_dir):
+        for root in roots:
+            if not path_within(candidate, root):
+                continue
+            rel = candidate.relative_to(root)
+            # The default passphrase directory is explicitly excluded by SKIP_DIRS.
+            if root == workspace / "assistant" and any(part in SKIP_DIRS for part in rel.parts):
+                continue
+            raise ValueError(f"备份输出/口令目录不能位于被备份树内：{candidate}（根：{root}）")
+
+
 def run(cmd: list[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: int = 1800) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, input=input_text, text=True,
                                encoding="utf-8", errors="replace", capture_output=True, timeout=timeout)
@@ -445,6 +474,12 @@ def main() -> int:
 
     out_dir = (args.out or workspace / "backups" / "full").resolve()
     passphrase_dir = (args.passphrase_dir or workspace / "assistant" / ".hooks" / "full-backup-passphrases").resolve()
+    skill_source = find_skill_source(workspace)
+    try:
+        validate_backup_dirs(workspace, memory, home, out_dir, passphrase_dir, skill_source)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     label = re.sub(r"[^A-Za-z0-9_.-]+", "-", args.label).strip("-")
     archive_stem = f"{'quick-backup' if args.quick else 'full-backup'}-{stamp}" + (f"-{label}" if label else "")
@@ -509,7 +544,6 @@ def main() -> int:
             shutil.copy2(restore_script, stage / "restore.py")
             os.chmod(stage / "restore.py", 0o700)
 
-            skill_source = find_skill_source(workspace)
             skill_bundled = skill_source is not None
             if skill_source is not None:
                 copy_skill_bundle(skill_source, stage, copied, excluded)
@@ -582,7 +616,25 @@ def main() -> int:
             )
             removed = 0
             for old in archives[:max(0, len(archives) - args.keep + 1)]:
-                for item in (old, old.with_name(old.name + ".sha256"), old.with_name(old.name + ".receipt.json")):
+                old_receipt = old.with_name(old.name + ".receipt.json")
+                old_passphrase = None
+                if old_receipt.is_file():
+                    try:
+                        old_data = json.loads(old_receipt.read_text(encoding="utf-8"))
+                        candidate = Path(str(old_data.get("passphrase_file") or ""))
+                        if (candidate.parent == passphrase_dir
+                                and candidate.name == f"{old.stem}.passphrase"
+                                and candidate.is_file() and not candidate.is_symlink()):
+                            old_passphrase = candidate
+                    except (OSError, ValueError):
+                        pass
+                if old_passphrase is None:
+                    candidate = passphrase_dir / f"{old.stem}.passphrase"
+                    if candidate.is_file() and not candidate.is_symlink():
+                        old_passphrase = candidate
+                for item in (old, old.with_name(old.name + ".sha256"), old_receipt, old_passphrase):
+                    if item is None:
+                        continue
                     try:
                         item.unlink()
                         removed += 1
